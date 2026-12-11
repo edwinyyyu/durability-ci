@@ -524,14 +524,21 @@ def detach_snapshot() -> None:
     powershell(f"Dismount-DiskImage -ImagePath '{SNAPSHOT_VHD}' | Out-Null")
 
 
-def _read(path: str) -> bytes | None:
+class Unreadable:
+    """A file whose name exists but whose content Windows refuses to return."""
+
+    def __init__(self, error: OSError) -> None:
+        self.reason = f"{type(error).__name__} errno={error.errno} winerror={getattr(error, 'winerror', None)}"
+
+
+def _read(path: str) -> bytes | Unreadable | None:
     try:
         with open(path, "rb") as stream:
             return stream.read()
     except FileNotFoundError:
         return None
     except OSError as error:
-        return f"unreadable: {error}".encode()
+        return Unreadable(error)
 
 
 def examine(letter: str, expected: dict) -> str:
@@ -542,6 +549,8 @@ def examine(letter: str, expected: dict) -> str:
         data = _read(directory + expected["path"])
         if data is None:
             return "file missing"
+        if isinstance(data, Unreadable):
+            return f"file UNREADABLE ({data.reason})"
         if digest(data) == expected["sha"]:
             return "file complete"
         if len(data) == 0:
@@ -553,6 +562,8 @@ def examine(letter: str, expected: dict) -> str:
         data = _read(directory + expected["path"])
         if data is None:
             return "file missing"
+        if isinstance(data, Unreadable):
+            return f"file UNREADABLE ({data.reason})"
         if digest(data) == expected["new_sha"]:
             return "file holds the NEW content"
         if digest(data) == expected["old_sha"]:
@@ -563,6 +574,8 @@ def examine(letter: str, expected: dict) -> str:
     temp_note = "temp name gone" if temp is None else "temp name still present"
     if target is None:
         state = "target name missing"
+    elif isinstance(target, Unreadable):
+        state = f"target UNREADABLE ({target.reason})"
     elif digest(target) == expected["new_sha"]:
         state = "target holds the NEW file"
     elif digest(target) == expected["old_sha"]:
@@ -633,8 +646,7 @@ def main() -> int:
         name
         for case, name in plan
         if CASES[case][1]
-        and digest(_read(f"{letter}:\\index\\{name}{CASES[case][1]}") or b"")
-        != digest(payload(name + ":old"))
+        and _read(f"{letter}:\\index\\{name}{CASES[case][1]}") != payload(name + ":old")
     ]
     detach_snapshot()
     print("baseline copy: files missing their old content:", len(baseline_bad), flush=True)
