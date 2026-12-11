@@ -46,6 +46,7 @@ SNAPSHOT_VHD = WORK + r"\snapshot.vhd"
 LETTER = "T"
 SNAPSHOT_LETTER = "S"
 DIRECTORY = LETTER + r":\index"
+ELSEWHERE = LETTER + r":\elsewhere"
 
 GENERIC_READ = 0x80000000
 GENERIC_WRITE = 0x40000000
@@ -99,6 +100,9 @@ k32.SetFilePointerEx.argtypes = [
     wt.DWORD,
 ]
 k32.SetFilePointerEx.restype = wt.BOOL
+msvcrt = ctypes.CDLL("msvcrt")
+msvcrt.memcmp.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t]
+msvcrt.memcmp.restype = ctypes.c_int
 
 
 def _check(ok: object, what: str) -> None:
@@ -222,20 +226,36 @@ class Disk:
             flags=0,
         )
         self._buffer = ctypes.create_string_buffer(DISK_BYTES)
+        self._second = ctypes.create_string_buffer(DISK_BYTES)
 
-    def snapshot(self) -> tuple[bytes, float]:
-        """Return the disk's blocks, compressed, and the seconds the read took."""
-        started = time.perf_counter()
+    def _read_into(self, buffer: ctypes.Array) -> None:
         _check(k32.SetFilePointerEx(self._handle, 0, None, FILE_BEGIN), "SetFilePointerEx")
         read = wt.DWORD(0)
         _check(
-            k32.ReadFile(self._handle, self._buffer, DISK_BYTES, ctypes.byref(read), None),
+            k32.ReadFile(self._handle, buffer, DISK_BYTES, ctypes.byref(read), None),
             "ReadFile disk",
         )
-        elapsed = time.perf_counter() - started
         if read.value != DISK_BYTES:
             raise OSError(f"short disk read: {read.value}")
-        return zlib.compress(self._buffer.raw, 1), elapsed
+
+    def snapshot(self) -> tuple[bytes, dict]:
+        """Return the disk's blocks, compressed, and how the copy went.
+
+        The disk is read twice, back to back. If the two reads are
+        identical, nothing was written while the first one ran, so the
+        first is an exact image of one instant.
+        """
+        started = time.perf_counter()
+        self._read_into(self._buffer)
+        first_done = time.perf_counter()
+        self._read_into(self._second)
+        second_done = time.perf_counter()
+        unchanged = msvcrt.memcmp(self._buffer, self._second, DISK_BYTES) == 0
+        return zlib.compress(self._buffer.raw, 1), {
+            "first_read_seconds": first_done - started,
+            "both_reads_seconds": second_done - started,
+            "unchanged_during_copy": unchanged,
+        }
 
     def close(self) -> None:
         close(self._handle)
@@ -269,49 +289,58 @@ def _replaced(name: str) -> dict:
     }
 
 
+def _rewritten(name: str) -> dict:
+    return {
+        "kind": "rewrite",
+        "path": name + ".dat",
+        "old_sha": digest(payload(name + ":old")),
+        "new_sha": digest(payload(name + ":new")),
+    }
+
+
 def _path(name: str) -> str:
     return DIRECTORY + "\\" + name
 
 
-def case_new_file_flushed(name: str, disk: Disk) -> tuple[dict, bytes, float, dict]:
+def case_new_file_flushed(name: str, disk: Disk) -> tuple[dict, bytes, dict, dict]:
     handle = open_handle(_path(name), disposition=CREATE_ALWAYS)
     write_all(handle, payload(name))
     flush(handle)
-    image, seconds = disk.snapshot()
+    image, copy = disk.snapshot()
     close(handle)
-    return _new_file(name), image, seconds, {}
+    return _new_file(name), image, copy, {}
 
 
-def case_new_file_not_flushed(name: str, disk: Disk) -> tuple[dict, bytes, float, dict]:
+def case_new_file_not_flushed(name: str, disk: Disk) -> tuple[dict, bytes, dict, dict]:
     handle = open_handle(_path(name), disposition=CREATE_ALWAYS)
     write_all(handle, payload(name))
-    image, seconds = disk.snapshot()
+    image, copy = disk.snapshot()
     close(handle)
-    return _new_file(name), image, seconds, {}
+    return _new_file(name), image, copy, {}
 
 
-def case_other_handle_held(name: str, disk: Disk) -> tuple[dict, bytes, float, dict]:
+def case_other_handle_held(name: str, disk: Disk) -> tuple[dict, bytes, dict, dict]:
     """One handle creates the file and stays open; a second writes and closes; the first flushes."""
     holder = open_handle(_path(name), disposition=CREATE_ALWAYS)
     writer = open_handle(_path(name), disposition=CREATE_ALWAYS)
     write_all(writer, payload(name))
     close(writer)
     flush(holder)
-    image, seconds = disk.snapshot()
+    image, copy = disk.snapshot()
     close(holder)
-    return _new_file(name), image, seconds, {}
+    return _new_file(name), image, copy, {}
 
 
-def case_other_handle_reopened(name: str, disk: Disk) -> tuple[dict, bytes, float, dict]:
+def case_other_handle_reopened(name: str, disk: Disk) -> tuple[dict, bytes, dict, dict]:
     """One handle writes and closes; a handle opened afterwards flushes."""
     writer = open_handle(_path(name), disposition=CREATE_ALWAYS)
     write_all(writer, payload(name))
     close(writer)
     later = open_handle(_path(name), disposition=OPEN_EXISTING)
     flush(later)
-    image, seconds = disk.snapshot()
+    image, copy = disk.snapshot()
     close(later)
-    return _new_file(name), image, seconds, {}
+    return _new_file(name), image, copy, {}
 
 
 def _write_temp_and_rename(name: str, flags: int = MOVEFILE_REPLACE_EXISTING) -> None:
@@ -322,28 +351,28 @@ def _write_temp_and_rename(name: str, flags: int = MOVEFILE_REPLACE_EXISTING) ->
     rename(_path(name + ".tmp"), _path(name + ".idx"), flags)
 
 
-def case_rename_not_flushed(name: str, disk: Disk) -> tuple[dict, bytes, float, dict]:
+def case_rename_not_flushed(name: str, disk: Disk) -> tuple[dict, bytes, dict, dict]:
     _write_temp_and_rename(name)
-    image, seconds = disk.snapshot()
-    return _replaced(name), image, seconds, {}
+    image, copy = disk.snapshot()
+    return _replaced(name), image, copy, {}
 
 
-def case_rename_then_flush_file(name: str, disk: Disk) -> tuple[dict, bytes, float, dict]:
+def case_rename_then_flush_file(name: str, disk: Disk) -> tuple[dict, bytes, dict, dict]:
     _write_temp_and_rename(name)
     handle = open_handle(_path(name + ".idx"), disposition=OPEN_EXISTING)
     flush(handle)
-    image, seconds = disk.snapshot()
+    image, copy = disk.snapshot()
     close(handle)
-    return _replaced(name), image, seconds, {}
+    return _replaced(name), image, copy, {}
 
 
-def case_rename_write_through(name: str, disk: Disk) -> tuple[dict, bytes, float, dict]:
+def case_rename_write_through(name: str, disk: Disk) -> tuple[dict, bytes, dict, dict]:
     _write_temp_and_rename(name, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)
-    image, seconds = disk.snapshot()
-    return _replaced(name), image, seconds, {}
+    image, copy = disk.snapshot()
+    return _replaced(name), image, copy, {}
 
 
-def case_rename_then_flush_directory(name: str, disk: Disk) -> tuple[dict, bytes, float, dict]:
+def case_rename_then_flush_directory(name: str, disk: Disk) -> tuple[dict, bytes, dict, dict]:
     _write_temp_and_rename(name)
     note: dict = {}
     try:
@@ -360,51 +389,94 @@ def case_rename_then_flush_directory(name: str, disk: Disk) -> tuple[dict, bytes
             note["directory_flush"] = f"flush failed: {error}"
         finally:
             close(handle)
-    image, seconds = disk.snapshot()
-    return _replaced(name), image, seconds, note
+    image, copy = disk.snapshot()
+    return _replaced(name), image, copy, note
 
 
-def case_rename_then_flush_other_file(name: str, disk: Disk) -> tuple[dict, bytes, float, dict]:
+def case_rename_then_flush_other_file(name: str, disk: Disk) -> tuple[dict, bytes, dict, dict]:
     """After the rename, an unrelated existing file on the volume is rewritten in place and flushed."""
     _write_temp_and_rename(name)
     other = open_handle(_path("other.db"), disposition=OPEN_EXISTING)
     write_all(other, payload(name + ":other")[:4096])
     flush(other)
-    image, seconds = disk.snapshot()
+    image, copy = disk.snapshot()
     close(other)
-    return _replaced(name), image, seconds, {}
+    return _replaced(name), image, copy, {}
 
 
+def case_rename_then_flush_file_elsewhere(name: str, disk: Disk) -> tuple[dict, bytes, dict, dict]:
+    """As above, but the unrelated file is in a different directory."""
+    _write_temp_and_rename(name)
+    other = open_handle(ELSEWHERE + "\\other.db", disposition=OPEN_EXISTING)
+    write_all(other, payload(name + ":other")[:4096])
+    flush(other)
+    image, copy = disk.snapshot()
+    close(other)
+    return _replaced(name), image, copy, {}
+
+
+def _rewrite_in_place(name: str) -> None:
+    writer = open_handle(_path(name + ".dat"), disposition=OPEN_EXISTING)
+    write_all(writer, payload(name + ":new"))
+    close(writer)
+
+
+def case_rewrite_not_flushed(name: str, disk: Disk) -> tuple[dict, bytes, dict, dict]:
+    _rewrite_in_place(name)
+    image, copy = disk.snapshot()
+    return _rewritten(name), image, copy, {}
+
+
+def case_rewrite_flushed_by_other_handle(name: str, disk: Disk) -> tuple[dict, bytes, dict, dict]:
+    """One handle overwrites an existing file in place and closes; a handle opened afterwards flushes."""
+    _rewrite_in_place(name)
+    later = open_handle(_path(name + ".dat"), disposition=OPEN_EXISTING)
+    flush(later)
+    image, copy = disk.snapshot()
+    close(later)
+    return _rewritten(name), image, copy, {}
+
+
+# Each case: its sequence, and the file that must exist with old content beforehand.
 CASES = {
-    "new file, written, not flushed (control)": (case_new_file_not_flushed, False),
-    "new file, written, flushed": (case_new_file_flushed, False),
+    "new file, written, not flushed (control)": (case_new_file_not_flushed, None),
+    "new file, written, flushed": (case_new_file_flushed, None),
     "new file, written by one handle, flushed by a handle held since creation": (
         case_other_handle_held,
-        False,
+        None,
     ),
     "new file, written by one handle, flushed by a handle opened afterwards": (
         case_other_handle_reopened,
-        False,
+        None,
     ),
-    "rename over an existing file, nothing after (control)": (case_rename_not_flushed, True),
+    "rename over an existing file, nothing after (control)": (case_rename_not_flushed, ".idx"),
     "rename over an existing file, then flush the renamed file": (
         case_rename_then_flush_file,
-        True,
+        ".idx",
     ),
     "rename over an existing file with MOVEFILE_WRITE_THROUGH, nothing after": (
         case_rename_write_through,
-        True,
+        ".idx",
     ),
     "rename over an existing file, then flush the directory": (
         case_rename_then_flush_directory,
-        True,
+        ".idx",
     ),
     "rename over an existing file, then rewrite and flush another file": (
         case_rename_then_flush_other_file,
-        True,
+        ".idx",
     ),
-    "rename to a new name, nothing after (control)": (case_rename_not_flushed, False),
-    "rename to a new name, then flush the renamed file": (case_rename_then_flush_file, False),
+    "rename to a new name, nothing after (control)": (case_rename_not_flushed, None),
+    "rename to a new name, then flush the renamed file": (case_rename_then_flush_file, None),
+    "rename over an existing file, then rewrite and flush a file in another directory": (
+        case_rename_then_flush_file_elsewhere,
+        ".idx",
+    ),
+    "existing file rewritten in place, not flushed (control)": (case_rewrite_not_flushed, ".dat"),
+    "existing file rewritten in place by one handle, flushed by a handle opened afterwards": (
+        case_rewrite_flushed_by_other_handle,
+        ".dat",
+    ),
 }
 
 
@@ -477,6 +549,15 @@ def examine(letter: str, expected: dict) -> str:
         if data.count(0) == len(data):
             return f"file present, {len(data)} bytes, all zero"
         return f"file present, {len(data)} bytes, wrong content"
+    if expected["kind"] == "rewrite":
+        data = _read(directory + expected["path"])
+        if data is None:
+            return "file missing"
+        if digest(data) == expected["new_sha"]:
+            return "file holds the NEW content"
+        if digest(data) == expected["old_sha"]:
+            return "file holds the OLD content"
+        return f"file holds {len(data)} bytes that are neither old nor new"
     target = _read(directory + expected["target"])
     temp = _read(directory + expected["temp"])
     temp_note = "temp name gone" if temp is None else "temp name still present"
@@ -503,8 +584,10 @@ def main() -> int:
 
     disk_number, footer = create_base_disk(arguments.fs)
     os.makedirs(DIRECTORY)
-    with open(_path("other.db"), "wb") as other:
-        other.write(payload("other.db"))
+    os.makedirs(ELSEWHERE)
+    for folder in (DIRECTORY, ELSEWHERE):
+        with open(folder + "\\other.db", "wb") as other:
+            other.write(payload("other.db"))
 
     rng = random.Random(20261211)
     plan: list[tuple[str, str]] = []
@@ -515,8 +598,9 @@ def main() -> int:
             plan.append((case, f"t{trial:02d}c{list(CASES).index(case):02d}"))
     # Files that a rename replaces exist, with their old content, before anything runs.
     for case, name in plan:
-        if CASES[case][1]:
-            with open(_path(name + ".idx"), "wb") as target:
+        suffix = CASES[case][1]
+        if suffix:
+            with open(_path(name + suffix), "wb") as target:
                 target.write(payload(name + ":old"))
     flush_volume()
     time.sleep(3)
@@ -526,14 +610,14 @@ def main() -> int:
     records: list[dict] = []
     for case, name in plan:
         function = CASES[case][0]
-        expected, image, seconds, note = function(name, disk)
+        expected, image, copy, note = function(name, disk)
         records.append(
             {
                 "case": case,
                 "name": name,
                 "expected": expected,
                 "image": image,
-                "snapshot_seconds": seconds,
+                "copy": copy,
                 "note": note,
             }
         )
@@ -549,7 +633,8 @@ def main() -> int:
         name
         for case, name in plan
         if CASES[case][1]
-        and digest(_read(f"{letter}:\\index\\{name}.idx") or b"") != digest(payload(name + ":old"))
+        and digest(_read(f"{letter}:\\index\\{name}{CASES[case][1]}") or b"")
+        != digest(payload(name + ":old"))
     ]
     detach_snapshot()
     print("baseline copy: files missing their old content:", len(baseline_bad), flush=True)
@@ -565,19 +650,25 @@ def main() -> int:
 
     summary: dict[str, dict[str, int]] = {case: {} for case in CASES}
     notes: dict[str, dict[str, int]] = {case: {} for case in CASES}
+    changed = 0
     for record in records:
         outcomes = summary[record["case"]]
-        outcomes[record["outcome"]] = outcomes.get(record["outcome"], 0) + 1
+        outcome = record["outcome"]
+        if not record["copy"]["unchanged_during_copy"]:
+            changed += 1
+            outcome += " [disk changed during the copy]"
+        outcomes[outcome] = outcomes.get(outcome, 0) + 1
         for value in record["note"].values():
             notes[record["case"]][value] = notes[record["case"]].get(value, 0) + 1
-    seconds = sorted(record["snapshot_seconds"] for record in records)
+    seconds = sorted(record["copy"]["first_read_seconds"] for record in records)
 
     lines = [
         f"## {version}, {arguments.fs}",
         "",
         f"{arguments.trials} trials per case. Copying the disk took "
         f"{seconds[len(seconds) // 2] * 1000:.0f} ms (median), {seconds[-1] * 1000:.0f} ms (longest). "
-        f"Baseline files missing their old content: {len(baseline_bad)}.",
+        f"Baseline files missing their old content: {len(baseline_bad)}. "
+        f"Copies during which the disk changed: {changed} of {len(records)}.",
         "",
         "| Sequence before the simulated power cut | What the disk held afterwards |",
         "|---|---|",
@@ -604,6 +695,7 @@ def main() -> int:
                 "file_system": arguments.fs,
                 "trials": arguments.trials,
                 "baseline_missing": baseline_bad,
+                "changed_during_copy": changed,
                 "summary": summary,
                 "notes": notes,
                 "records": records,
