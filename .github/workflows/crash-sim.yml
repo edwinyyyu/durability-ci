@@ -1,0 +1,30 @@
+name: crash-sim
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  simulate:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2022, windows-2025]
+        fs: [NTFS, exFAT]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Simulate power loss
+        shell: pwsh
+        run: python crash_sim.py --fs ${{ matrix.fs }} --trials 8 --out results-${{ matrix.os }}-${{ matrix.fs }}.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: results-${{ matrix.os }}-${{ matrix.fs }}
+          path: results-*.json
+          if-no-files-found: ignore

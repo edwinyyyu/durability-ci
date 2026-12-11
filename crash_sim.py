@@ -1,0 +1,618 @@
+"""Simulated power loss on a Windows volume.
+
+A power cut keeps what the file system has written to the disk and loses
+everything it still holds in memory. This script reproduces that without
+cutting power:
+
+1. A file system is created on a small virtual disk.
+2. One sequence of file operations runs (a case).
+3. Straight after the sequence, every block of the virtual disk is read
+   through the raw disk device, which sits below the file system and its
+   cache. That copy is what a power cut at that instant would leave.
+4. Later, each copy is attached as a disk of its own. Windows mounts it
+   as it would after a crash (NTFS replays its log) and the script looks
+   at which files are there and what they hold.
+
+Every case with a flush has a control without one. A control that shows
+the loss proves the copy can see a loss.
+
+The copy holds every write the file system issued before the read
+finished. It cannot tell whether a physical drive would have honored the
+flush command, and a write issued in the instant after the sequence can
+make a copy look better than the worst case; the controls bound that.
+"""
+
+from __future__ import annotations
+
+import argparse
+import ctypes
+import ctypes.wintypes as wt
+import hashlib
+import json
+import os
+import random
+import subprocess
+import sys
+import time
+import zlib
+
+DISK_MEBIBYTES = 64
+DISK_BYTES = DISK_MEBIBYTES * 1024 * 1024
+FOOTER_BYTES = 512
+PAYLOAD_BYTES = 256 * 1024
+WORK = r"C:\crashsim"
+BASE_VHD = WORK + r"\base.vhd"
+SNAPSHOT_VHD = WORK + r"\snapshot.vhd"
+LETTER = "T"
+SNAPSHOT_LETTER = "S"
+DIRECTORY = LETTER + r":\index"
+
+GENERIC_READ = 0x80000000
+GENERIC_WRITE = 0x40000000
+SHARE_ALL = 0x1 | 0x2 | 0x4
+CREATE_ALWAYS = 2
+OPEN_EXISTING = 3
+FILE_ATTRIBUTE_NORMAL = 0x80
+FILE_FLAG_BACKUP_SEMANTICS = 0x02000000
+MOVEFILE_REPLACE_EXISTING = 0x1
+MOVEFILE_WRITE_THROUGH = 0x8
+FILE_BEGIN = 0
+INVALID_HANDLE = wt.HANDLE(-1).value
+
+k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+k32.CreateFileW.argtypes = [
+    wt.LPCWSTR,
+    wt.DWORD,
+    wt.DWORD,
+    wt.LPVOID,
+    wt.DWORD,
+    wt.DWORD,
+    wt.HANDLE,
+]
+k32.CreateFileW.restype = wt.HANDLE
+k32.WriteFile.argtypes = [
+    wt.HANDLE,
+    wt.LPCVOID,
+    wt.DWORD,
+    ctypes.POINTER(wt.DWORD),
+    wt.LPVOID,
+]
+k32.WriteFile.restype = wt.BOOL
+k32.ReadFile.argtypes = [
+    wt.HANDLE,
+    wt.LPVOID,
+    wt.DWORD,
+    ctypes.POINTER(wt.DWORD),
+    wt.LPVOID,
+]
+k32.ReadFile.restype = wt.BOOL
+k32.FlushFileBuffers.argtypes = [wt.HANDLE]
+k32.FlushFileBuffers.restype = wt.BOOL
+k32.CloseHandle.argtypes = [wt.HANDLE]
+k32.CloseHandle.restype = wt.BOOL
+k32.MoveFileExW.argtypes = [wt.LPCWSTR, wt.LPCWSTR, wt.DWORD]
+k32.MoveFileExW.restype = wt.BOOL
+k32.SetFilePointerEx.argtypes = [
+    wt.HANDLE,
+    ctypes.c_longlong,
+    ctypes.POINTER(ctypes.c_longlong),
+    wt.DWORD,
+]
+k32.SetFilePointerEx.restype = wt.BOOL
+
+
+def _check(ok: object, what: str) -> None:
+    if not ok:
+        raise ctypes.WinError(ctypes.get_last_error(), what)
+
+
+def open_handle(
+    path: str,
+    *,
+    disposition: int,
+    access: int = GENERIC_READ | GENERIC_WRITE,
+    flags: int = FILE_ATTRIBUTE_NORMAL,
+) -> int:
+    handle = k32.CreateFileW(path, access, SHARE_ALL, None, disposition, flags, None)
+    if handle is None or handle == INVALID_HANDLE:
+        raise ctypes.WinError(ctypes.get_last_error(), f"CreateFileW {path}")
+    return handle
+
+
+def write_all(handle: int, data: bytes) -> None:
+    written = wt.DWORD(0)
+    _check(k32.WriteFile(handle, data, len(data), ctypes.byref(written), None), "WriteFile")
+    if written.value != len(data):
+        raise OSError(f"short write: {written.value} of {len(data)}")
+
+
+def flush(handle: int) -> None:
+    _check(k32.FlushFileBuffers(handle), "FlushFileBuffers")
+
+
+def close(handle: int) -> None:
+    _check(k32.CloseHandle(handle), "CloseHandle")
+
+
+def rename(source: str, target: str, flags: int = MOVEFILE_REPLACE_EXISTING) -> None:
+    _check(k32.MoveFileExW(source, target, flags), f"MoveFileExW {source} -> {target}")
+
+
+def payload(label: str) -> bytes:
+    """Recognizable bytes that differ for every label."""
+    block = hashlib.sha256(label.encode()).digest()
+    return (block * (PAYLOAD_BYTES // len(block) + 1))[:PAYLOAD_BYTES]
+
+
+def digest(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def powershell(script: str) -> str:
+    result = subprocess.run(
+        ["powershell", "-NoProfile", "-NonInteractive", "-Command", script],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if result.returncode != 0:
+        raise RuntimeError(
+            f"powershell failed ({result.returncode}):\n{script}\n"
+            f"stdout:\n{result.stdout}\nstderr:\n{result.stderr}"
+        )
+    return result.stdout
+
+
+def field(output: str, name: str) -> str:
+    for line in output.splitlines():
+        if line.startswith(name + "="):
+            return line[len(name) + 1 :].strip()
+    raise RuntimeError(f"no {name}= line in:\n{output}")
+
+
+def create_base_disk(file_system: str) -> tuple[int, bytes]:
+    """Create, attach, and format the virtual disk. Return its disk number and VHD footer."""
+    os.makedirs(WORK, exist_ok=True)
+    script_path = WORK + r"\create.txt"
+    with open(script_path, "w") as script:
+        script.write(f'create vdisk file="{BASE_VHD}" maximum={DISK_MEBIBYTES} type=fixed\n')
+    created = subprocess.run(
+        ["diskpart", "/s", script_path], capture_output=True, text=True, check=False
+    )
+    print(created.stdout)
+    if created.returncode != 0 or not os.path.exists(BASE_VHD):
+        raise RuntimeError(f"diskpart create vdisk failed:\n{created.stdout}\n{created.stderr}")
+    size = os.path.getsize(BASE_VHD)
+    if size != DISK_BYTES + FOOTER_BYTES:
+        raise RuntimeError(f"unexpected VHD size {size}")
+    with open(BASE_VHD, "rb") as vhd:
+        vhd.seek(DISK_BYTES)
+        footer = vhd.read(FOOTER_BYTES)
+    if footer[:8] != b"conectix":
+        raise RuntimeError("VHD footer not found where expected")
+    output = powershell(
+        f"""
+        $ErrorActionPreference = 'Stop'
+        $image = Mount-DiskImage -ImagePath '{BASE_VHD}' -PassThru
+        $disk = $image | Get-Disk
+        if ($disk.IsOffline) {{ Set-Disk -Number $disk.Number -IsOffline $false }}
+        if ($disk.IsReadOnly) {{ Set-Disk -Number $disk.Number -IsReadOnly $false }}
+        Initialize-Disk -Number $disk.Number -PartitionStyle MBR
+        New-Partition -DiskNumber $disk.Number -UseMaximumSize -DriveLetter {LETTER} | Out-Null
+        Format-Volume -DriveLetter {LETTER} -FileSystem {file_system} -Confirm:$false | Out-Null
+        $disk = Get-Disk -Number $disk.Number
+        Write-Output ("DISK=" + $disk.Number)
+        Write-Output ("SIZE=" + $disk.Size)
+        """
+    )
+    print(output)
+    if int(field(output, "SIZE")) != DISK_BYTES:
+        raise RuntimeError("virtual disk size differs from the VHD's data size")
+    return int(field(output, "DISK")), footer
+
+
+class Disk:
+    """The raw device of the virtual disk, read below the file system."""
+
+    def __init__(self, number: int) -> None:
+        self._handle = open_handle(
+            rf"\\.\PhysicalDrive{number}",
+            disposition=OPEN_EXISTING,
+            access=GENERIC_READ,
+            flags=0,
+        )
+        self._buffer = ctypes.create_string_buffer(DISK_BYTES)
+
+    def snapshot(self) -> tuple[bytes, float]:
+        """Return the disk's blocks, compressed, and the seconds the read took."""
+        started = time.perf_counter()
+        _check(k32.SetFilePointerEx(self._handle, 0, None, FILE_BEGIN), "SetFilePointerEx")
+        read = wt.DWORD(0)
+        _check(
+            k32.ReadFile(self._handle, self._buffer, DISK_BYTES, ctypes.byref(read), None),
+            "ReadFile disk",
+        )
+        elapsed = time.perf_counter() - started
+        if read.value != DISK_BYTES:
+            raise OSError(f"short disk read: {read.value}")
+        return zlib.compress(self._buffer.raw, 1), elapsed
+
+    def close(self) -> None:
+        close(self._handle)
+
+
+def flush_volume() -> None:
+    """Make everything written so far durable, as a clean starting point."""
+    handle = open_handle(rf"\\.\{LETTER}:", disposition=OPEN_EXISTING, flags=0)
+    try:
+        flush(handle)
+    finally:
+        close(handle)
+
+
+# ---------------------------------------------------------------------------
+# Cases. Each returns what to look for in the copy of the disk.
+# ---------------------------------------------------------------------------
+
+
+def _new_file(name: str) -> dict:
+    return {"kind": "new_file", "path": name, "sha": digest(payload(name))}
+
+
+def _replaced(name: str) -> dict:
+    return {
+        "kind": "rename",
+        "target": name + ".idx",
+        "temp": name + ".tmp",
+        "old_sha": digest(payload(name + ":old")),
+        "new_sha": digest(payload(name + ":new")),
+    }
+
+
+def _path(name: str) -> str:
+    return DIRECTORY + "\\" + name
+
+
+def case_new_file_flushed(name: str, disk: Disk) -> tuple[dict, bytes, float, dict]:
+    handle = open_handle(_path(name), disposition=CREATE_ALWAYS)
+    write_all(handle, payload(name))
+    flush(handle)
+    image, seconds = disk.snapshot()
+    close(handle)
+    return _new_file(name), image, seconds, {}
+
+
+def case_new_file_not_flushed(name: str, disk: Disk) -> tuple[dict, bytes, float, dict]:
+    handle = open_handle(_path(name), disposition=CREATE_ALWAYS)
+    write_all(handle, payload(name))
+    image, seconds = disk.snapshot()
+    close(handle)
+    return _new_file(name), image, seconds, {}
+
+
+def case_other_handle_held(name: str, disk: Disk) -> tuple[dict, bytes, float, dict]:
+    """One handle creates the file and stays open; a second writes and closes; the first flushes."""
+    holder = open_handle(_path(name), disposition=CREATE_ALWAYS)
+    writer = open_handle(_path(name), disposition=CREATE_ALWAYS)
+    write_all(writer, payload(name))
+    close(writer)
+    flush(holder)
+    image, seconds = disk.snapshot()
+    close(holder)
+    return _new_file(name), image, seconds, {}
+
+
+def case_other_handle_reopened(name: str, disk: Disk) -> tuple[dict, bytes, float, dict]:
+    """One handle writes and closes; a handle opened afterwards flushes."""
+    writer = open_handle(_path(name), disposition=CREATE_ALWAYS)
+    write_all(writer, payload(name))
+    close(writer)
+    later = open_handle(_path(name), disposition=OPEN_EXISTING)
+    flush(later)
+    image, seconds = disk.snapshot()
+    close(later)
+    return _new_file(name), image, seconds, {}
+
+
+def _write_temp_and_rename(name: str, flags: int = MOVEFILE_REPLACE_EXISTING) -> None:
+    temp = open_handle(_path(name + ".tmp"), disposition=CREATE_ALWAYS)
+    write_all(temp, payload(name + ":new"))
+    flush(temp)
+    close(temp)
+    rename(_path(name + ".tmp"), _path(name + ".idx"), flags)
+
+
+def case_rename_not_flushed(name: str, disk: Disk) -> tuple[dict, bytes, float, dict]:
+    _write_temp_and_rename(name)
+    image, seconds = disk.snapshot()
+    return _replaced(name), image, seconds, {}
+
+
+def case_rename_then_flush_file(name: str, disk: Disk) -> tuple[dict, bytes, float, dict]:
+    _write_temp_and_rename(name)
+    handle = open_handle(_path(name + ".idx"), disposition=OPEN_EXISTING)
+    flush(handle)
+    image, seconds = disk.snapshot()
+    close(handle)
+    return _replaced(name), image, seconds, {}
+
+
+def case_rename_write_through(name: str, disk: Disk) -> tuple[dict, bytes, float, dict]:
+    _write_temp_and_rename(name, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)
+    image, seconds = disk.snapshot()
+    return _replaced(name), image, seconds, {}
+
+
+def case_rename_then_flush_directory(name: str, disk: Disk) -> tuple[dict, bytes, float, dict]:
+    _write_temp_and_rename(name)
+    note: dict = {}
+    try:
+        handle = open_handle(
+            DIRECTORY, disposition=OPEN_EXISTING, flags=FILE_FLAG_BACKUP_SEMANTICS
+        )
+    except OSError as error:
+        note["directory_flush"] = f"open failed: {error}"
+    else:
+        try:
+            flush(handle)
+            note["directory_flush"] = "ok"
+        except OSError as error:
+            note["directory_flush"] = f"flush failed: {error}"
+        finally:
+            close(handle)
+    image, seconds = disk.snapshot()
+    return _replaced(name), image, seconds, note
+
+
+def case_rename_then_flush_other_file(name: str, disk: Disk) -> tuple[dict, bytes, float, dict]:
+    """After the rename, an unrelated existing file on the volume is rewritten in place and flushed."""
+    _write_temp_and_rename(name)
+    other = open_handle(_path("other.db"), disposition=OPEN_EXISTING)
+    write_all(other, payload(name + ":other")[:4096])
+    flush(other)
+    image, seconds = disk.snapshot()
+    close(other)
+    return _replaced(name), image, seconds, {}
+
+
+CASES = {
+    "new file, written, not flushed (control)": (case_new_file_not_flushed, False),
+    "new file, written, flushed": (case_new_file_flushed, False),
+    "new file, written by one handle, flushed by a handle held since creation": (
+        case_other_handle_held,
+        False,
+    ),
+    "new file, written by one handle, flushed by a handle opened afterwards": (
+        case_other_handle_reopened,
+        False,
+    ),
+    "rename over an existing file, nothing after (control)": (case_rename_not_flushed, True),
+    "rename over an existing file, then flush the renamed file": (
+        case_rename_then_flush_file,
+        True,
+    ),
+    "rename over an existing file with MOVEFILE_WRITE_THROUGH, nothing after": (
+        case_rename_write_through,
+        True,
+    ),
+    "rename over an existing file, then flush the directory": (
+        case_rename_then_flush_directory,
+        True,
+    ),
+    "rename over an existing file, then rewrite and flush another file": (
+        case_rename_then_flush_other_file,
+        True,
+    ),
+    "rename to a new name, nothing after (control)": (case_rename_not_flushed, False),
+    "rename to a new name, then flush the renamed file": (case_rename_then_flush_file, False),
+}
+
+
+# ---------------------------------------------------------------------------
+# Looking at a copy of the disk.
+# ---------------------------------------------------------------------------
+
+
+def attach_snapshot(image: bytes, footer: bytes) -> str:
+    for attempt in range(20):
+        try:
+            with open(SNAPSHOT_VHD, "wb") as vhd:
+                vhd.write(zlib.decompress(image))
+                vhd.write(footer)
+            break
+        except OSError:
+            if attempt == 19:
+                raise
+            time.sleep(0.25)
+    output = powershell(
+        f"""
+        $ErrorActionPreference = 'Stop'
+        $image = Mount-DiskImage -ImagePath '{SNAPSHOT_VHD}' -PassThru
+        $disk = $image | Get-Disk
+        if ($disk.IsOffline) {{ Set-Disk -Number $disk.Number -IsOffline $false }}
+        if ($disk.IsReadOnly) {{ Set-Disk -Number $disk.Number -IsReadOnly $false }}
+        $part = Get-Partition -DiskNumber $disk.Number | Select-Object -First 1
+        if (-not $part.DriveLetter -or [int][char]$part.DriveLetter -eq 0) {{
+            Set-Partition -DiskNumber $disk.Number -PartitionNumber $part.PartitionNumber -NewDriveLetter {SNAPSHOT_LETTER}
+            $part = Get-Partition -DiskNumber $disk.Number -PartitionNumber $part.PartitionNumber
+        }}
+        Write-Output ("LETTER=" + $part.DriveLetter)
+        """
+    )
+    letter = field(output, "LETTER")
+    root = letter + ":\\"
+    for _ in range(40):
+        if os.path.isdir(root):
+            return letter
+        time.sleep(0.25)
+    raise RuntimeError(f"snapshot volume {root} did not appear:\n{output}")
+
+
+def detach_snapshot() -> None:
+    powershell(f"Dismount-DiskImage -ImagePath '{SNAPSHOT_VHD}' | Out-Null")
+
+
+def _read(path: str) -> bytes | None:
+    try:
+        with open(path, "rb") as stream:
+            return stream.read()
+    except FileNotFoundError:
+        return None
+    except OSError as error:
+        return f"unreadable: {error}".encode()
+
+
+def examine(letter: str, expected: dict) -> str:
+    directory = letter + ":\\index\\"
+    if not os.path.isdir(directory):
+        return "the directory itself is missing"
+    if expected["kind"] == "new_file":
+        data = _read(directory + expected["path"])
+        if data is None:
+            return "file missing"
+        if digest(data) == expected["sha"]:
+            return "file complete"
+        if len(data) == 0:
+            return "file present but empty"
+        if data.count(0) == len(data):
+            return f"file present, {len(data)} bytes, all zero"
+        return f"file present, {len(data)} bytes, wrong content"
+    target = _read(directory + expected["target"])
+    temp = _read(directory + expected["temp"])
+    temp_note = "temp name gone" if temp is None else "temp name still present"
+    if target is None:
+        state = "target name missing"
+    elif digest(target) == expected["new_sha"]:
+        state = "target holds the NEW file"
+    elif digest(target) == expected["old_sha"]:
+        state = "target holds the OLD file"
+    else:
+        state = f"target holds {len(target)} unexpected bytes"
+    return f"{state}; {temp_note}"
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--fs", default="NTFS")
+    parser.add_argument("--trials", type=int, default=8)
+    parser.add_argument("--out", default="results.json")
+    arguments = parser.parse_args()
+
+    version = subprocess.run(["cmd", "/c", "ver"], capture_output=True, text=True).stdout.strip()
+    print("Windows:", version, "| file system:", arguments.fs, flush=True)
+
+    disk_number, footer = create_base_disk(arguments.fs)
+    os.makedirs(DIRECTORY)
+    with open(_path("other.db"), "wb") as other:
+        other.write(payload("other.db"))
+
+    rng = random.Random(20261211)
+    plan: list[tuple[str, str]] = []
+    for trial in range(arguments.trials):
+        order = list(CASES)
+        rng.shuffle(order)
+        for case in order:
+            plan.append((case, f"t{trial:02d}c{list(CASES).index(case):02d}"))
+    # Files that a rename replaces exist, with their old content, before anything runs.
+    for case, name in plan:
+        if CASES[case][1]:
+            with open(_path(name + ".idx"), "wb") as target:
+                target.write(payload(name + ":old"))
+    flush_volume()
+    time.sleep(3)
+
+    disk = Disk(disk_number)
+    baseline, _ = disk.snapshot()
+    records: list[dict] = []
+    for case, name in plan:
+        function = CASES[case][0]
+        expected, image, seconds, note = function(name, disk)
+        records.append(
+            {
+                "case": case,
+                "name": name,
+                "expected": expected,
+                "image": image,
+                "snapshot_seconds": seconds,
+                "note": note,
+            }
+        )
+        time.sleep(rng.uniform(0.05, 0.4))
+    disk.close()
+    print(f"ran {len(records)} sequences; examining the copies", flush=True)
+
+    powershell(f"Dismount-DiskImage -ImagePath '{BASE_VHD}' | Out-Null")
+
+    # The baseline copy must show every to-be-replaced file with its old content.
+    letter = attach_snapshot(baseline, footer)
+    baseline_bad = [
+        name
+        for case, name in plan
+        if CASES[case][1]
+        and digest(_read(f"{letter}:\\index\\{name}.idx") or b"") != digest(payload(name + ":old"))
+    ]
+    detach_snapshot()
+    print("baseline copy: files missing their old content:", len(baseline_bad), flush=True)
+
+    for number, record in enumerate(records, 1):
+        letter = attach_snapshot(record.pop("image"), footer)
+        try:
+            record["outcome"] = examine(letter, record["expected"])
+        finally:
+            detach_snapshot()
+        if number % 10 == 0:
+            print(f"examined {number}/{len(records)}", flush=True)
+
+    summary: dict[str, dict[str, int]] = {case: {} for case in CASES}
+    notes: dict[str, dict[str, int]] = {case: {} for case in CASES}
+    for record in records:
+        outcomes = summary[record["case"]]
+        outcomes[record["outcome"]] = outcomes.get(record["outcome"], 0) + 1
+        for value in record["note"].values():
+            notes[record["case"]][value] = notes[record["case"]].get(value, 0) + 1
+    seconds = sorted(record["snapshot_seconds"] for record in records)
+
+    lines = [
+        f"## {version}, {arguments.fs}",
+        "",
+        f"{arguments.trials} trials per case. Copying the disk took "
+        f"{seconds[len(seconds) // 2] * 1000:.0f} ms (median), {seconds[-1] * 1000:.0f} ms (longest). "
+        f"Baseline files missing their old content: {len(baseline_bad)}.",
+        "",
+        "| Sequence before the simulated power cut | What the disk held afterwards |",
+        "|---|---|",
+    ]
+    for case in CASES:
+        outcome_text = "<br>".join(
+            f"{count}x {outcome}" for outcome, count in sorted(summary[case].items())
+        )
+        if notes[case]:
+            outcome_text += "<br>" + "<br>".join(
+                f"(directory flush: {count}x {value})" for value, count in notes[case].items()
+            )
+        lines.append(f"| {case} | {outcome_text} |")
+    report = "\n".join(lines) + "\n"
+    print(report)
+    step_summary = os.environ.get("GITHUB_STEP_SUMMARY")
+    if step_summary:
+        with open(step_summary, "a", encoding="utf-8") as stream:
+            stream.write(report)
+    with open(arguments.out, "w", encoding="utf-8") as stream:
+        json.dump(
+            {
+                "windows": version,
+                "file_system": arguments.fs,
+                "trials": arguments.trials,
+                "baseline_missing": baseline_bad,
+                "summary": summary,
+                "notes": notes,
+                "records": records,
+            },
+            stream,
+            indent=1,
+        )
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
