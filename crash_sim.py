@@ -437,6 +437,37 @@ def case_rewrite_flushed_by_other_handle(name: str, disk: Disk) -> tuple[dict, b
     return _rewritten(name), image, copy, {}
 
 
+def _file_in_new_directories(name: str) -> tuple[str, dict]:
+    """Create two nested directories and return a file path inside the deeper one."""
+    relative = name + ".outer\\inner"
+    os.makedirs(_path(relative))
+    return _path(relative + "\\file"), {
+        "kind": "new_file",
+        "path": relative + "\\file",
+        "sha": digest(payload(name)),
+    }
+
+
+def case_new_directories_file_not_flushed(name: str, disk: Disk) -> tuple[dict, bytes, dict, dict]:
+    path, expected = _file_in_new_directories(name)
+    handle = open_handle(path, disposition=CREATE_ALWAYS)
+    write_all(handle, payload(name))
+    image, copy = disk.snapshot()
+    close(handle)
+    return expected, image, copy, {}
+
+
+def case_new_directories_file_flushed(name: str, disk: Disk) -> tuple[dict, bytes, dict, dict]:
+    """Two new nested directories, then a new file in the deeper one, written and flushed."""
+    path, expected = _file_in_new_directories(name)
+    handle = open_handle(path, disposition=CREATE_ALWAYS)
+    write_all(handle, payload(name))
+    flush(handle)
+    image, copy = disk.snapshot()
+    close(handle)
+    return expected, image, copy, {}
+
+
 # Each case: its sequence, and the file that must exist with old content beforehand.
 CASES = {
     "new file, written, not flushed (control)": (case_new_file_not_flushed, None),
@@ -471,6 +502,14 @@ CASES = {
     "rename over an existing file, then rewrite and flush a file in another directory": (
         case_rename_then_flush_file_elsewhere,
         ".idx",
+    ),
+    "two new nested directories, then a new file in them, not flushed (control)": (
+        case_new_directories_file_not_flushed,
+        None,
+    ),
+    "two new nested directories, then a new file in them, flushed": (
+        case_new_directories_file_flushed,
+        None,
     ),
     "existing file rewritten in place, not flushed (control)": (case_rewrite_not_flushed, ".dat"),
     "existing file rewritten in place by one handle, flushed by a handle opened afterwards": (
