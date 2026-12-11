@@ -437,6 +437,51 @@ def case_rewrite_flushed_by_other_handle(name: str, disk: Disk) -> tuple[dict, b
     return _rewritten(name), image, copy, {}
 
 
+def _write_unflushed_temp_and_rename(name: str) -> None:
+    """As `_write_temp_and_rename`, but the temp file is not flushed before the rename."""
+    temp = open_handle(_path(name + ".tmp"), disposition=CREATE_ALWAYS)
+    write_all(temp, payload(name + ":new"))
+    close(temp)
+    rename(_path(name + ".tmp"), _path(name + ".idx"))
+
+
+def case_unflushed_rename_nothing_after(name: str, disk: Disk) -> tuple[dict, bytes, dict, dict]:
+    _write_unflushed_temp_and_rename(name)
+    image, copy = disk.snapshot()
+    return _replaced(name), image, copy, {}
+
+
+def case_unflushed_rename_then_flush_other_file(name: str, disk: Disk) -> tuple[dict, bytes, dict, dict]:
+    """The renamed file's bytes were never flushed; an unrelated file in the directory is flushed."""
+    _write_unflushed_temp_and_rename(name)
+    other = open_handle(_path("other.db"), disposition=OPEN_EXISTING)
+    write_all(other, payload(name + ":other")[:4096])
+    flush(other)
+    image, copy = disk.snapshot()
+    close(other)
+    return _replaced(name), image, copy, {}
+
+
+def case_unflushed_rename_then_flush_file_elsewhere(name: str, disk: Disk) -> tuple[dict, bytes, dict, dict]:
+    """As above, with the unrelated file in a different directory."""
+    _write_unflushed_temp_and_rename(name)
+    other = open_handle(ELSEWHERE + "\\other.db", disposition=OPEN_EXISTING)
+    write_all(other, payload(name + ":other")[:4096])
+    flush(other)
+    image, copy = disk.snapshot()
+    close(other)
+    return _replaced(name), image, copy, {}
+
+
+def case_unflushed_rename_then_flush_file(name: str, disk: Disk) -> tuple[dict, bytes, dict, dict]:
+    _write_unflushed_temp_and_rename(name)
+    handle = open_handle(_path(name + ".idx"), disposition=OPEN_EXISTING)
+    flush(handle)
+    image, copy = disk.snapshot()
+    close(handle)
+    return _replaced(name), image, copy, {}
+
+
 def _file_in_new_directories(name: str) -> tuple[str, dict]:
     """Create two nested directories and return a file path inside the deeper one."""
     relative = name + ".outer\\inner"
@@ -501,6 +546,22 @@ CASES = {
     "rename to a new name, then flush the renamed file": (case_rename_then_flush_file, None),
     "rename over an existing file, then rewrite and flush a file in another directory": (
         case_rename_then_flush_file_elsewhere,
+        ".idx",
+    ),
+    "temp file not flushed, rename over an existing file, nothing after (control)": (
+        case_unflushed_rename_nothing_after,
+        ".idx",
+    ),
+    "temp file not flushed, rename over an existing file, then rewrite and flush another file": (
+        case_unflushed_rename_then_flush_other_file,
+        ".idx",
+    ),
+    "temp file not flushed, rename over an existing file, then rewrite and flush a file in another directory": (
+        case_unflushed_rename_then_flush_file_elsewhere,
+        ".idx",
+    ),
+    "temp file not flushed, rename over an existing file, then flush the renamed file": (
+        case_unflushed_rename_then_flush_file,
         ".idx",
     ),
     "two new nested directories, then a new file in them, not flushed (control)": (
@@ -619,8 +680,12 @@ def examine(letter: str, expected: dict) -> str:
         state = "target holds the NEW file"
     elif digest(target) == expected["old_sha"]:
         state = "target holds the OLD file"
+    elif len(target) == 0:
+        state = "target is EMPTY"
+    elif target.count(0) == len(target):
+        state = f"target holds {len(target)} bytes, all zero"
     else:
-        state = f"target holds {len(target)} unexpected bytes"
+        state = f"target holds {len(target)} bytes that are neither the old file nor the new"
     return f"{state}; {temp_note}"
 
 
