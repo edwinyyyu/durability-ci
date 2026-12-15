@@ -31,6 +31,7 @@ import hashlib
 import json
 import os
 import random
+import sqlite3
 import subprocess
 import sys
 import time
@@ -47,6 +48,7 @@ LETTER = "T"
 SNAPSHOT_LETTER = "S"
 DIRECTORY = LETTER + r":\index"
 ELSEWHERE = LETTER + r":\elsewhere"
+DATABASES = LETTER + r":\databases"
 
 GENERIC_READ = 0x80000000
 GENERIC_WRITE = 0x40000000
@@ -513,8 +515,112 @@ def case_new_directories_file_flushed(name: str, disk: Disk) -> tuple[dict, byte
     return expected, image, copy, {}
 
 
+# A SQLite database in its own directory, with the settings Python opens it
+# with: a rollback journal that is deleted to commit, and synchronous=FULL.
+
+
+def create_database(path: str) -> None:
+    connection = sqlite3.connect(path)
+    connection.execute("CREATE TABLE marker (value TEXT NOT NULL)")
+    connection.execute("CREATE TABLE filler (id INTEGER PRIMARY KEY, data BLOB NOT NULL)")
+    connection.execute("INSERT INTO marker VALUES ('old')")
+    connection.executemany(
+        "INSERT INTO filler (data) VALUES (?)", [(payload(f"{number}")[:4096],) for number in range(16)]
+    )
+    connection.commit()
+    connection.close()
+
+
+def commit_transaction(path: str, value: str) -> sqlite3.Connection:
+    """Commit one transaction that changes existing pages and grows the file.
+
+    The connection is returned open, since closing it could write more.
+    """
+    connection = sqlite3.connect(path)
+    connection.execute("UPDATE marker SET value = ?", (value,))
+    connection.executemany(
+        "INSERT INTO filler (data) VALUES (?)", [(payload(f"{value}{number}")[:4096],) for number in range(8)]
+    )
+    connection.commit()
+    return connection
+
+
+def _database(name: str) -> dict:
+    return {"kind": "database", "path": name + ".db"}
+
+
+def case_commit(name: str, disk: Disk) -> tuple[dict, bytes, dict, dict]:
+    connection = commit_transaction(f"{DATABASES}\\{name}.db", "new")
+    image, copy = disk.snapshot()
+    connection.close()
+    return _database(name), image, copy, {}
+
+
+def _write_and_flush_new_file(path: str, label: str) -> None:
+    handle = open_handle(path, disposition=CREATE_ALWAYS)
+    write_all(handle, payload(label))
+    flush(handle)
+    close(handle)
+
+
+def case_commit_then_new_file_elsewhere(name: str, disk: Disk) -> tuple[dict, bytes, dict, dict]:
+    """The commit, then what a save into a new numbered index file does."""
+    connection = commit_transaction(f"{DATABASES}\\{name}.db", "new")
+    _write_and_flush_new_file(_path(name + ".1.idx"), name)
+    image, copy = disk.snapshot()
+    connection.close()
+    return _database(name), image, copy, {}
+
+
+def case_commit_then_rewrite_file_elsewhere(name: str, disk: Disk) -> tuple[dict, bytes, dict, dict]:
+    """The commit, then what an index that is saved in place does."""
+    connection = commit_transaction(f"{DATABASES}\\{name}.db", "new")
+    other = open_handle(ELSEWHERE + "\\other.db", disposition=OPEN_EXISTING)
+    write_all(other, payload(name + ":other")[:4096])
+    flush(other)
+    image, copy = disk.snapshot()
+    close(other)
+    connection.close()
+    return _database(name), image, copy, {}
+
+
+def case_commit_then_new_file_beside(name: str, disk: Disk) -> tuple[dict, bytes, dict, dict]:
+    connection = commit_transaction(f"{DATABASES}\\{name}.db", "new")
+    _write_and_flush_new_file(f"{DATABASES}\\{name}.1.idx", name)
+    image, copy = disk.snapshot()
+    connection.close()
+    return _database(name), image, copy, {}
+
+
+def case_commit_new_file_elsewhere_commit(name: str, disk: Disk) -> tuple[dict, bytes, dict, dict]:
+    """A whole numbered save: a commit, the new index file, and the commit that records it."""
+    commit_transaction(f"{DATABASES}\\{name}.db", "before").close()
+    _write_and_flush_new_file(_path(name + ".1.idx"), name)
+    connection = commit_transaction(f"{DATABASES}\\{name}.db", "new")
+    image, copy = disk.snapshot()
+    connection.close()
+    return _database(name), image, copy, {}
+
+
 # Each case: its sequence, and the file that must exist with old content beforehand.
 CASES = {
+    "SQLite commit, nothing after": (case_commit, "database"),
+    "SQLite commit, then write and flush a new file in another directory": (
+        case_commit_then_new_file_elsewhere,
+        "database",
+    ),
+    "SQLite commit, then rewrite and flush a file in another directory": (
+        case_commit_then_rewrite_file_elsewhere,
+        "database",
+    ),
+    "SQLite commit, then write and flush a new file in the same directory": (
+        case_commit_then_new_file_beside,
+        "database",
+    ),
+    "SQLite commit, then a new flushed file in another directory, then a second SQLite commit": (
+        case_commit_new_file_elsewhere_commit,
+        "database",
+    ),
     "new file, written, not flushed (control)": (case_new_file_not_flushed, None),
     "new file, written, flushed": (case_new_file_flushed, None),
     "new file, written by one handle, flushed by a handle held since creation": (
@@ -641,7 +747,31 @@ def _read(path: str) -> bytes | Unreadable | None:
         return Unreadable(error)
 
 
+def examine_database(path: str) -> str:
+    """Open a database as a restarted program would, and say what it holds."""
+    journal = _read(path + "-journal")
+    if journal is None:
+        journal_note = "no journal"
+    elif isinstance(journal, Unreadable):
+        journal_note = f"journal UNREADABLE ({journal.reason})"
+    else:
+        journal_note = f"journal of {len(journal)} bytes"
+    connection = sqlite3.connect(path)
+    try:
+        value = connection.execute("SELECT value FROM marker").fetchone()[0]
+        check = connection.execute("PRAGMA integrity_check").fetchone()[0]
+        rows = connection.execute("SELECT count(*), count(DISTINCT data) FROM filler").fetchone()
+    except sqlite3.Error as error:
+        return f"database does NOT open: {type(error).__name__}: {error}; {journal_note}"
+    finally:
+        connection.close()
+    health = "intact" if check == "ok" else f"CORRUPT ({check[:80]})"
+    return f"database opens, {health}, holds '{value}', {rows[0]} rows; {journal_note}"
+
+
 def examine(letter: str, expected: dict) -> str:
+    if expected["kind"] == "database":
+        return examine_database(f"{letter}:\\databases\\{expected['path']}")
     directory = letter + ":\\index\\"
     if not os.path.isdir(directory):
         return "the directory itself is missing"
@@ -694,14 +824,19 @@ def main() -> int:
     parser.add_argument("--fs", default="NTFS")
     parser.add_argument("--trials", type=int, default=8)
     parser.add_argument("--out", default="results.json")
+    parser.add_argument("--only", default="", help="run the cases whose name contains this")
     arguments = parser.parse_args()
 
     version = subprocess.run(["cmd", "/c", "ver"], capture_output=True, text=True).stdout.strip()
     print("Windows:", version, "| file system:", arguments.fs, flush=True)
+    print("SQLite:", sqlite3.sqlite_version, flush=True)
+    for case in [case for case in CASES if arguments.only not in case]:
+        del CASES[case]
 
     disk_number, footer = create_base_disk(arguments.fs)
     os.makedirs(DIRECTORY)
     os.makedirs(ELSEWHERE)
+    os.makedirs(DATABASES)
     for folder in (DIRECTORY, ELSEWHERE):
         with open(folder + "\\other.db", "wb") as other:
             other.write(payload("other.db"))
@@ -716,7 +851,9 @@ def main() -> int:
     # Files that a rename replaces exist, with their old content, before anything runs.
     for case, name in plan:
         suffix = CASES[case][1]
-        if suffix:
+        if suffix == "database":
+            create_database(f"{DATABASES}\\{name}.db")
+        elif suffix:
             with open(_path(name + suffix), "wb") as target:
                 target.write(payload(name + ":old"))
     flush_volume()
@@ -749,8 +886,15 @@ def main() -> int:
     baseline_bad = [
         name
         for case, name in plan
-        if CASES[case][1]
+        if CASES[case][1] not in (None, "database")
         and _read(f"{letter}:\\index\\{name}{CASES[case][1]}") != payload(name + ":old")
+    ]
+    baseline_bad += [
+        name
+        for case, name in plan
+        if CASES[case][1] == "database"
+        and "opens, intact, holds 'old', 16 rows; no journal"
+        not in examine_database(f"{letter}:\\databases\\{name}.db")
     ]
     detach_snapshot()
     print("baseline copy: files missing their old content:", len(baseline_bad), flush=True)

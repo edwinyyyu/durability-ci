@@ -21,7 +21,7 @@ jobs:
       - uses: actions/checkout@v4
       - name: Simulate power loss
         shell: pwsh
-        run: python crash_sim.py --fs ${{ matrix.fs }} --trials 8 --out results-${{ matrix.os }}-${{ matrix.fs }}.json
+        run: python crash_sim.py --fs ${{ matrix.fs }} --trials 8 --only "SQLite commit" --out results-${{ matrix.os }}-${{ matrix.fs }}.json
       - uses: actions/upload-artifact@v4
         if: always()
         with:
