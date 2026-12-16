@@ -56,6 +56,7 @@ PROTOCOLS = [
     "save with a flushed rename, file then directory",
     "save with a flushed rename, directory then file",
     "publish in a new directory, its creation not flushed",
+    *(protocol + workload.SETTING + "journal_mode=WAL" for protocol in workload.TURBOVEC_PROTOCOLS),
     "save holding the old index open, set journal_mode=WAL",
     "save with the old index set aside, set journal_mode=WAL",
     "save into a numbered file, another writer flushes first, set journal_mode=WAL",

@@ -11,6 +11,8 @@ the disk there. `verdict` opens what a copy holds, as a restarted store would.
 
 from __future__ import annotations
 
+import functools
+import hashlib
 import json
 import os
 import random
@@ -39,6 +41,63 @@ def payload(label: str, size: int = INDEX_BYTES) -> bytes:
     return random.Random(label).randbytes(size)
 
 
+# The turbovec protocols: how turbovec saves, then who flushes.
+IN_PLACE, REWRITE = "turbovec saves in place", "turbovec rewrites its file"
+STORE_FLUSH = ", the store flushes"
+DISTURBED = ", another writer flushes first"
+TURBOVEC_PROTOCOLS = [kind + rest for kind in (IN_PLACE, REWRITE) for rest in ("", DISTURBED, STORE_FLUSH + DISTURBED)]
+TURBOVEC_RETURNED = "turbovec's save returned"
+_DIMENSIONS, _VECTORS = 16, 4000
+
+
+def _turbovec_add(index, seed: int, first_key: int, count: int) -> None:
+    import numpy
+
+    vectors = numpy.random.default_rng(seed).standard_normal((count, _DIMENSIONS)).astype(numpy.float32)
+    vectors /= numpy.linalg.norm(vectors, axis=1, keepdims=True)
+    index.add_with_ids(vectors, numpy.arange(first_key, first_key + count, dtype=numpy.uint64))
+
+
+def _turbovec_old():
+    from turbovec import IdMapIndex
+
+    index = IdMapIndex(_DIMENSIONS, 4)
+    _turbovec_add(index, 1, 0, _VECTORS)
+    return index
+
+
+def _turbovec_change(index, protocol: str) -> None:
+    """Add and remove vectors. Enough removals make turbovec rewrite the file."""
+    _turbovec_add(index, 2, 10 * _VECTORS, 200)
+    for key in random.Random(3).sample(range(_VECTORS), 2000 if protocol.startswith(REWRITE) else 20):
+        index.remove(key)
+
+
+def _turbovec_digest(index) -> str:
+    return hashlib.sha256(index.to_bytes()).hexdigest()
+
+
+@functools.cache
+def _turbovec_digests(protocol: str) -> dict[str, str]:
+    index = _turbovec_old()
+    old = _turbovec_digest(index)
+    _turbovec_change(index, protocol)
+    return {old: "old", _turbovec_digest(index): "new"}
+
+
+def _turbovec_content(path: Path, protocol: str) -> str:
+    """Whether the index that turbovec loads is exactly the old or the new one."""
+    from turbovec import IdMapIndex
+
+    if not path.exists():
+        return "missing"
+    try:
+        index = IdMapIndex.load(str(path))
+    except BaseException as error:  # a panic in turbovec is not an Exception
+        return f"does not load ({type(error).__name__}: {str(error)[:70]})"
+    return _turbovec_digests(protocol).get(_turbovec_digest(index), f"loads with other content ({len(index)} vectors)")
+
+
 class Workload:
     """The files of one run, named after `name`, under `root`."""
 
@@ -46,6 +105,7 @@ class Workload:
         self.index = root / "index" / f"{name}.idx"
         self.numbered = [root / "index" / f"{name}.{number}.idx" for number in (0, 1)]
         self.aside = root / "index" / f"{name}.old"
+        self.turbovec = root / "index" / f"{name}.tv"
         self.fresh = root / f"{name}.fresh" / "inner"
         self.database = root / "databases" / f"{name}.db"
         self.other = root / "elsewhere" / "other.bin"
@@ -64,8 +124,11 @@ class Workload:
         _, self.setting, _ = _split(protocol)
         for directory in (self.index.parent, self.database.parent, self.other.parent):
             directory.mkdir(parents=True, exist_ok=True)
-        self.index.write_bytes(payload(self.name + ":old"))
-        self.numbered[0].write_bytes(payload(self.name + ":old"))
+        if protocol.startswith("turbovec"):
+            _turbovec_old().sync(str(self.turbovec))
+        else:
+            self.index.write_bytes(payload(self.name + ":old"))
+            self.numbered[0].write_bytes(payload(self.name + ":old"))
         if not self.other.exists():
             self.other.write_bytes(payload("other", 4096))
         connection = self._connect()
@@ -99,6 +162,9 @@ class Workload:
     def run(self, protocol: str, step) -> None:
         """Run `protocol`. With `FULL_FLUSH` after its name, SQLite flushes with F_FULLFSYNC on macOS."""
         name, self.setting, self.full_flush = _split(protocol)
+        if name in TURBOVEC_PROTOCOLS:
+            self._save_turbovec(step, name)
+            return
         {
             "publish": self._publish,
             "publish in a new directory": self._publish_in_new_directory,
@@ -227,6 +293,37 @@ class Workload:
         self.numbered[0].unlink()
         self.rewrite_and_flush_other()
         step("old index deleted")
+        connection.close()
+
+    def _save_turbovec(self, step, protocol: str) -> None:
+        """A save by turbovec itself, as in pull request 2045, whose store then flushes the file and its name."""
+        from turbovec import IdMapIndex
+
+        index = IdMapIndex.load(str(self.turbovec))
+        _turbovec_change(index, protocol)
+        connection = self._connect()
+        self._commit(connection, "operation = 'new', pending = 1")
+        step("operation committed")
+        superblock = self.turbovec.read_bytes()[:64]
+        if DISTURBED in protocol:
+            os.environ["CRASH_OTHER"] = str(self.other)  # read by crash_shim.c, where it is loaded
+        try:
+            index.sync(str(self.turbovec))
+        finally:
+            os.environ.pop("CRASH_OTHER", None)
+        # Each rewrite draws a new random number into the start of the file.
+        rewritten = self.turbovec.read_bytes()[:64] != superblock
+        assert rewritten == protocol.startswith(REWRITE), f"{protocol}: rewritten is {rewritten}"
+        if DISTURBED in protocol:
+            self.rewrite_and_flush_other()
+        step(TURBOVEC_RETURNED)
+        if STORE_FLUSH in protocol:
+            index_persistence.flush_index_file(self.turbovec)
+            step("published")
+        self._commit(connection, "pending = 0")
+        step("log trimmed")
+        self._commit(connection, "pending = pending")
+        step("log trimmed, another transaction committed")
         connection.close()
 
     def _save_file_then_directory(self, step) -> None:
@@ -375,7 +472,10 @@ def verdict(root: Path, name: str, protocol: str) -> str:
     state = f"operation {operation}, {'in the log' if pending else 'not in the log'}"
     if protocol == "SQLite commits only":
         return f"ok: {state}"
-    content = _content(run.numbered[current] if "numbered" in protocol else run.index, name)
+    if protocol.startswith("turbovec"):
+        content = _turbovec_content(run.turbovec, protocol)
+    else:
+        content = _content(run.numbered[current] if "numbered" in protocol else run.index, name)
     if "set aside" in protocol and content not in ("old", "new"):
         for other in (run.aside, run.index.with_suffix(".tmp")):  # what a load would fall back to
             if (content := _content(other, name)) in ("old", "new"):

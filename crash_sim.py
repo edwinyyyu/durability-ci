@@ -646,6 +646,16 @@ PROTOCOL_STEPS = [
     ),
     ("save with a flushed rename, another writer flushes between them, set journal_mode=WAL", "renamed"),
     *(
+        (protocol + workload.SETTING + "journal_mode=WAL", step)
+        for protocol in workload.TURBOVEC_PROTOCOLS
+        for step in [
+            workload.TURBOVEC_RETURNED,
+            *(["published"] if workload.STORE_FLUSH in protocol else []),
+            "log trimmed",
+            "log trimmed, another transaction committed",
+        ]
+    ),
+    *(
         ("save with the old index set aside, set journal_mode=WAL", step)
         for step in ["old index set aside", "renamed", "published", "log trimmed", "old index deleted"]
     ),

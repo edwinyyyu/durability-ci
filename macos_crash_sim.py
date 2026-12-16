@@ -61,6 +61,16 @@ CASES = [
     ),
     ("save with a flushed rename, another writer flushes between them, set journal_mode=WAL" + workload.FULL_FLUSH, "renamed"),
     *(
+        (protocol + workload.SETTING + "journal_mode=WAL" + workload.FULL_FLUSH, step)
+        for protocol in workload.TURBOVEC_PROTOCOLS
+        for step in [
+            workload.TURBOVEC_RETURNED,
+            *(["published"] if workload.STORE_FLUSH in protocol else []),
+            "log trimmed",
+            "log trimmed, another transaction committed",
+        ]
+    ),
+    *(
         ("SQLite commits only" + workload.SETTING + setting + full, step)
         for setting in ["journal_mode=PERSIST", "journal_mode=TRUNCATE", "journal_mode=WAL"]
         for full in ["", workload.FULL_FLUSH]

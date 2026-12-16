@@ -140,6 +140,13 @@ def create_index_directory(path: Path) -> None:
         _flush_path(directory_path)
 
 
+def flush_index_file(path: Path) -> None:
+    """From pull request 2045: flush an index file that its library wrote, and its name."""
+    _flush_path(path)
+    if sys.platform != "win32":
+        _flush_path(path.parent)
+
+
 def _flush_path(path: Path) -> None:
     """
     Flush the file at `path` to the storage device.
