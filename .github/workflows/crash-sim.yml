@@ -7,7 +7,7 @@ on:
         description: "Systems to run: any of windows, linux, macos"
         default: "windows linux macos"
       only:
-        description: "Linux: run the protocols whose name contains this"
+        description: "Run the protocols whose name contains one of these, separated by |"
         default: ""
   push:
     branches: [main]
@@ -32,7 +32,7 @@ jobs:
         env:
           INDEX_BYTES: 32768  # every file of every case is on one 64 MiB disk
         run: |
-          python crash_sim.py --fs ${{ matrix.fs }} --trials 8 --only "protocol: " --out results-${{ matrix.os }}-${{ matrix.fs }}.json
+          python crash_sim.py --fs ${{ matrix.fs }} --trials 8 --only "${{ inputs.only || 'protocol: ' }}" --out results-${{ matrix.os }}-${{ matrix.fs }}.json
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -67,7 +67,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Simulate power loss
-        run: python3 macos_crash_sim.py --work "$RUNNER_TEMP/crashsim" --trials 8 --out results-macos.json
+        run: python3 macos_crash_sim.py --work "$RUNNER_TEMP/crashsim" --trials 8 --only "${{ inputs.only }}" --out results-macos.json
       - uses: actions/upload-artifact@v4
         if: always()
         with:

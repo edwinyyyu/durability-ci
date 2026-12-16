@@ -22,6 +22,15 @@ import index_persistence
 
 INDEX_BYTES = int(os.environ.get("INDEX_BYTES", 256 * 1024))
 FULL_FLUSH = ", fullfsync on"
+# A protocol's name can end with a SQLite setting, such as ", set journal_mode=PERSIST".
+SETTING = ", set "
+
+
+def _split(protocol: str) -> tuple[str, str, bool]:
+    """The protocol's name, its SQLite setting if it has one, and whether fullfsync is on."""
+    full = protocol.endswith(FULL_FLUSH)
+    name, _, setting = protocol.removesuffix(FULL_FLUSH).partition(SETTING)
+    return name, setting, full
 
 
 def payload(label: str, size: int = INDEX_BYTES) -> bytes:
@@ -38,22 +47,25 @@ class Workload:
         self.database = root / "databases" / f"{name}.db"
         self.other = root / "elsewhere" / "other.bin"
         self.name = name
-        self.full_flush = False
+        self.full_flush, self.setting = False, ""
 
     def _connect(self) -> sqlite3.Connection:
         connection = sqlite3.connect(self.database)
+        if self.setting:
+            connection.execute(f"PRAGMA {self.setting}").fetchall()
         if self.full_flush:
             connection.execute("PRAGMA fullfsync = ON")
         return connection
 
-    def create(self) -> None:
+    def create(self, protocol: str = "") -> None:
+        _, self.setting, _ = _split(protocol)
         for directory in (self.index.parent, self.database.parent, self.other.parent):
             directory.mkdir(parents=True, exist_ok=True)
         self.index.write_bytes(payload(self.name + ":old"))
         self.numbered[0].write_bytes(payload(self.name + ":old"))
         if not self.other.exists():
             self.other.write_bytes(payload("other", 4096))
-        connection = sqlite3.connect(self.database)
+        connection = self._connect()
         connection.execute(
             "CREATE TABLE state (operation TEXT, pending INTEGER, current INTEGER)"
         )
@@ -83,7 +95,7 @@ class Workload:
 
     def run(self, protocol: str, step) -> None:
         """Run `protocol`. With `FULL_FLUSH` after its name, SQLite flushes with F_FULLFSYNC on macOS."""
-        self.full_flush = protocol.endswith(FULL_FLUSH)
+        name, self.setting, self.full_flush = _split(protocol)
         {
             "publish": self._publish,
             "publish in a new directory": self._publish_in_new_directory,
@@ -95,7 +107,8 @@ class Workload:
             "save into a numbered file": self._save_numbered,
             "save with a flushed rename, file then directory": self._save_file_then_directory,
             "save with a flushed rename, directory then file": self._save_directory_then_file,
-        }[protocol.removesuffix(FULL_FLUSH)](step)
+            "publish in a new directory, its creation not flushed": self._publish_in_unflushed_directory,
+        }[name](step)
 
     def _publish(self, step, before_rename_flush=lambda: None, index: Path | None = None) -> None:
         index = index or self.index
@@ -106,6 +119,10 @@ class Workload:
 
     def _publish_in_new_directory(self, step) -> None:
         index_persistence.create_index_directory(self.fresh)
+        self._publish(step, index=self.fresh / "i.idx")
+
+    def _publish_in_unflushed_directory(self, step) -> None:
+        self.fresh.mkdir(parents=True)
         self._publish(step, index=self.fresh / "i.idx")
 
     def _publish_unflushed_rename(self, step) -> None:
@@ -233,7 +250,7 @@ def _content(path: Path, name: str) -> str:
 
 def verdict(root: Path, name: str, protocol: str) -> str:
     """What a restarted store finds. Starts with "ok" if nothing is lost or unusable."""
-    run, protocol = Workload(root, name), protocol.removesuffix(FULL_FLUSH)
+    run, (protocol, _, _) = Workload(root, name), _split(protocol)
     if protocol.startswith("publish"):
         path = run.fresh / "i.idx" if "new directory" in protocol else run.index
         return f"index {_content(path, name)}"

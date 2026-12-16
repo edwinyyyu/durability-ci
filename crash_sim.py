@@ -640,6 +640,15 @@ PROTOCOL_STEPS = [
     *(("save with a flushed rename", step) for step in ["operation committed", *PUBLISHED, "log trimmed", TRIM_ON_DISK]),
     ("save with a flushed rename, another writer flushes between them", "renamed"),
     *(("save into a numbered file", step) for step in ["numbered file flushed", "log trimmed", TRIM_ON_DISK]),
+    *(
+        (protocol + workload.SETTING + setting, step)
+        for setting in ["journal_mode=PERSIST", "journal_mode=TRUNCATE", "journal_mode=WAL", "synchronous=EXTRA"]
+        for protocol, steps in {
+            "SQLite commits only": ["operation committed", "operation committed, another file flushed"],
+            "save into a numbered file": ["numbered file flushed", "log trimmed", TRIM_ON_DISK],
+        }.items()
+        for step in steps
+    ),
 ]
 
 
@@ -896,7 +905,7 @@ def main() -> int:
     for case, name in plan:
         suffix = CASES[case][1]
         if suffix == "protocol":
-            workload.Workload(Path(LETTER + ":\\"), name).create()
+            workload.Workload(Path(LETTER + ":\\"), name).create(case.removeprefix("protocol: ").split("; ")[0])
         elif suffix == "database":
             create_database(f"{DATABASES}\\{name}.db")
         elif suffix:

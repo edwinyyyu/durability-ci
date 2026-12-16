@@ -55,6 +55,12 @@ PROTOCOLS = [
     "save into a numbered file",
     "save with a flushed rename, file then directory",
     "save with a flushed rename, directory then file",
+    "publish in a new directory, its creation not flushed",
+    *(
+        protocol + workload.SETTING + setting
+        for setting in ["journal_mode=PERSIST", "journal_mode=TRUNCATE", "journal_mode=WAL", "synchronous=EXTRA"]
+        for protocol in ["SQLite commits only", "save into a numbered file"]
+    ),
 ]
 
 
@@ -149,7 +155,7 @@ def record(file_system: str, protocol: str) -> tuple[bytes, list]:
         sh("mount", DEVICE, str(live))
         try:
             run = workload.Workload(live, "run")
-            run.create()
+            run.create(protocol)
             sh("sync", "-f", str(live))
             sh("umount", str(live))  # so that nothing of the setup is left to write
             sh("mount", DEVICE, str(live))
@@ -260,7 +266,7 @@ def main() -> int:
             if file_system not in Path("/proc/filesystems").read_text():
                 lines.append(f"{file_system}: not supported by this kernel ({supported.stderr.strip()})")
                 continue
-            for protocol in [name for name in PROTOCOLS if arguments.only in name]:
+            for protocol in [name for name in PROTOCOLS if any(part in name for part in arguments.only.split("|"))]:
                 started = time.time()
                 total: dict = collections.defaultdict(collections.Counter)
                 events = collections.Counter()

@@ -53,6 +53,13 @@ CASES = [
             ("save into a numbered file", TRIM_ON_DISK),
         ]
     ),
+    ("publish in a new directory, its creation not flushed", "published"),
+    *(
+        ("SQLite commits only" + workload.SETTING + setting + full, step)
+        for setting in ["journal_mode=PERSIST", "journal_mode=TRUNCATE", "journal_mode=WAL"]
+        for full in ["", workload.FULL_FLUSH]
+        for step in ["operation committed", "operation committed, another file flushed"]
+    ),
 ]
 
 
@@ -79,9 +86,11 @@ def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--trials", type=int, default=4)
     parser.add_argument("--fs", nargs="*", default=list(FILE_SYSTEMS))
+    parser.add_argument("--only", default="", help="run the protocols whose name contains one of these, separated by |")
     parser.add_argument("--work", type=Path, required=True)
     parser.add_argument("--out", default="results-macos.json")
     arguments = parser.parse_args()
+    CASES[:] = [case for case in CASES if any(part in case[0] for part in arguments.only.split("|"))]
     version = f"macOS {platform.mac_ver()[0]}, Darwin {platform.release()}, {platform.machine()}, SQLite {sqlite3.sqlite_version}"
     print(version, flush=True)
     work = arguments.work.resolve()
@@ -96,7 +105,7 @@ def main() -> int:
         plan = [(case, f"t{trial}c{number}") for trial in range(arguments.trials) for number, case in enumerate(CASES)]
         rng.shuffle(plan)
         for (protocol, _), name in plan:
-            workload.Workload(live, name).create()
+            workload.Workload(live, name).create(protocol)
         hdiutil("detach", device)
         device = attach(image, live)
         os.sync()
