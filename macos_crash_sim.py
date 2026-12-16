@@ -61,6 +61,11 @@ CASES = [
     ),
     ("save with a flushed rename, another writer flushes between them, set journal_mode=WAL" + workload.FULL_FLUSH, "renamed"),
     *(
+        (protocol + workload.SETTING + "journal_mode=PERSIST" + workload.FULL_FLUSH, step)
+        for protocol in workload.SPARE_PROTOCOLS
+        for step in ["operation committed", "published", "log trimmed", "log trimmed, another transaction committed"]
+    ),
+    *(
         (protocol + workload.SETTING + "journal_mode=WAL" + workload.FULL_FLUSH, step)
         for protocol in workload.TURBOVEC_PROTOCOLS
         for step in [

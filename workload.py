@@ -47,6 +47,11 @@ STORE_FLUSH = ", the store flushes"
 DISTURBED = ", another writer flushes first"
 TURBOVEC_PROTOCOLS = [kind + rest for kind in (IN_PLACE, REWRITE) for rest in ("", DISTURBED, STORE_FLUSH + DISTURBED)]
 TURBOVEC_RETURNED = "turbovec's save returned"
+# The same index in numbered files with spare room at their end, so that a save
+# in place never makes the file grow, and a whole save never replaces a file.
+FILL, NEXT = "turbovec fills spare room in place", "turbovec moves to a new numbered file"
+SPARE_PROTOCOLS = [kind + rest for kind in (FILL, NEXT) for rest in ("", DISTURBED)]
+_SPARE_BYTES = 32 * 1024
 _DIMENSIONS, _VECTORS = 16, 4000
 
 
@@ -98,6 +103,14 @@ def _turbovec_content(path: Path, protocol: str) -> str:
     return _turbovec_digests(protocol).get(_turbovec_digest(index), f"loads with other content ({len(index)} vectors)")
 
 
+def _sync_numbered(index, path: Path) -> None:
+    """Write the whole index to a new file and give it spare room, all before anything points at it."""
+    index.sync(str(path))
+    with open(path, "ab") as stream:
+        stream.write(bytes(_SPARE_BYTES))
+    index_persistence.flush_index_file(path)
+
+
 class Workload:
     """The files of one run, named after `name`, under `root`."""
 
@@ -124,7 +137,9 @@ class Workload:
         _, self.setting, _ = _split(protocol)
         for directory in (self.index.parent, self.database.parent, self.other.parent):
             directory.mkdir(parents=True, exist_ok=True)
-        if protocol.startswith("turbovec"):
+        if _split(protocol)[0] in SPARE_PROTOCOLS:
+            _sync_numbered(_turbovec_old(), self.numbered[0])
+        elif protocol.startswith("turbovec"):
             _turbovec_old().sync(str(self.turbovec))
         else:
             self.index.write_bytes(payload(self.name + ":old"))
@@ -162,6 +177,9 @@ class Workload:
     def run(self, protocol: str, step) -> None:
         """Run `protocol`. With `FULL_FLUSH` after its name, SQLite flushes with F_FULLFSYNC on macOS."""
         name, self.setting, self.full_flush = _split(protocol)
+        if name in SPARE_PROTOCOLS:
+            self._save_spare(step, name)
+            return
         if name in TURBOVEC_PROTOCOLS:
             self._save_turbovec(step, name)
             return
@@ -326,6 +344,40 @@ class Workload:
         step("log trimmed, another transaction committed")
         connection.close()
 
+    def _save_spare(self, step, protocol: str) -> None:
+        from turbovec import IdMapIndex
+
+        old, new = self.numbered
+        index = IdMapIndex.load(str(old))
+        _turbovec_change(index, protocol)
+        connection = self._connect()
+        self._commit(connection, "operation = 'new', pending = 1")
+        step("operation committed")
+        size = old.stat().st_size
+        if DISTURBED in protocol:
+            os.environ["CRASH_OTHER"] = str(self.other)
+        try:
+            if protocol.startswith(NEXT):
+                _sync_numbered(index, new)
+            else:
+                index.sync(str(old))
+                index_persistence.flush_index_file(old)
+                assert old.stat().st_size == size, "the file grew"
+        finally:
+            os.environ.pop("CRASH_OTHER", None)
+        if DISTURBED in protocol:
+            self.rewrite_and_flush_other()
+        step("published")
+        self._commit(connection, "pending = 0" + (", current = 1" if protocol.startswith(NEXT) else ""))
+        step("log trimmed")
+        if protocol.startswith(NEXT):
+            old.unlink()
+        if DISTURBED in protocol:
+            self.rewrite_and_flush_other()
+        self._commit(connection, "pending = pending")
+        step("log trimmed, another transaction committed")
+        connection.close()
+
     def _save_file_then_directory(self, step) -> None:
         with _both_flushed(self.index, file_first=True):
             self._save_renamed(step)
@@ -472,7 +524,9 @@ def verdict(root: Path, name: str, protocol: str) -> str:
     state = f"operation {operation}, {'in the log' if pending else 'not in the log'}"
     if protocol == "SQLite commits only":
         return f"ok: {state}"
-    if protocol.startswith("turbovec"):
+    if protocol in SPARE_PROTOCOLS:
+        content = _turbovec_content(run.numbered[current], protocol)
+    elif protocol.startswith("turbovec"):
         content = _turbovec_content(run.turbovec, protocol)
     else:
         content = _content(run.numbered[current] if "numbered" in protocol else run.index, name)
