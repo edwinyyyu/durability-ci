@@ -18,8 +18,11 @@ from __future__ import annotations
 
 import argparse
 import collections
+import gzip
+import itertools
 import json
 import os
+import pickle
 import platform
 import random
 import socket
@@ -202,15 +205,21 @@ def look(image: Path, file_system: str, protocol: str) -> str:
     return f"{found} || after a repair: {look_once(image, file_system, protocol, repair=True)}"
 
 
+_LOOKS = itertools.count()
+
+
 def look_once(image: Path, file_system: str, protocol: str, repair: bool) -> str:
     """Mount a copy of `image` as a restart would, and say what the store finds."""
-    check, at = STORE / "check.img", WORK / "check"
+    # A new file for each look. `mount` reuses a loop device that is still attached
+    # to the file it is given, with what that device had cached of an earlier disk.
+    check, at = STORE / f"check-{next(_LOOKS)}.img", WORK / "check"
     sh("cp", "--reflink=always", str(image), str(check))
     if repair:
         sh(*REPAIR[file_system], str(check), check=False)
     at.mkdir(exist_ok=True)
     mounted = sh("mount", "-o", "loop", *FILE_SYSTEMS[file_system][2], str(check), str(at), check=False)
     if mounted.returncode:
+        check.unlink()
         return f"FILE SYSTEM does not mount: {mounted.stderr.strip()[-90:]}"
     try:
         return workload.verdict(at, "run", protocol)
@@ -221,6 +230,21 @@ def look_once(image: Path, file_system: str, protocol: str, repair: bool) -> str
             time.sleep(0.25)
         if file_system == "btrfs":
             sh("btrfs", "device", "scan", "--forget", check=False)
+        check.unlink()
+
+
+def keep(base: bytes, events: list, image: Path, name: str, found: str, file_system: str, protocol: str) -> None:
+    """With KEEP set to a directory, save a disk that failed, how it came about, and three more looks at it."""
+    directory = os.environ.get("KEEP")
+    if not directory or found.startswith("ok"):
+        return
+    again = [look(image, file_system, protocol) for _ in range(3)]
+    at = Path(directory) / f"{file_system}-{name}-{time.time_ns()}"
+    Path(f"{at}.json").write_text(json.dumps({"protocol": protocol, "found": found, "again": again}, indent=1))
+    with gzip.open(f"{at}.img.gz", "wb", 1) as stream:
+        stream.write(image.read_bytes())
+    with gzip.open(f"{at}.events.gz", "wb", 1) as stream:
+        pickle.dump((base, events), stream)
 
 
 def crash_everywhere(file_system: str, protocol: str, rng: random.Random, mixed: int) -> dict:
@@ -233,6 +257,12 @@ def crash_everywhere(file_system: str, protocol: str, rng: random.Random, mixed:
     pending, step = [], "before the first step"
     chosen = set(rng.sample(range(len(events)), min(mixed, len(events))))
 
+    def see(kind: str, image: Path) -> None:
+        outcome = look(image, file_system, protocol)
+        found[step][kind, outcome] += 1
+        if file_system in ("ext4", "xfs", "btrfs"):
+            keep(base, events[: number + 1], image, f"{kind}-{number}", outcome, file_system, protocol)
+
     for number, event in enumerate(events):
         if event[0] == "write":
             points["write"] += 1
@@ -241,22 +271,22 @@ def crash_everywhere(file_system: str, protocol: str, rng: random.Random, mixed:
             pending.append((offset, data))
             if forced:
                 patch(flushed, [(offset, data)])
-                found[step]["flushed", look(flushed, file_system, protocol)] += 1
-            found[step]["issued", look(issued, file_system, protocol)] += 1
+                see("flushed", flushed)
+            see("issued", issued)
         elif event[0] == "flush":
             points["flush"] += 1
             patch(flushed, pending)
             pending = []
-            found[step]["flushed", look(flushed, file_system, protocol)] += 1
+            see("flushed", flushed)
         else:
             step = event[1]
-            found[step]["flushed", look(flushed, file_system, protocol)] += 1
-            found[step]["issued", look(issued, file_system, protocol)] += 1
+            see("flushed", flushed)
+            see("issued", issued)
         if number in chosen and pending:
             for _ in range(2):
                 sh("cp", "--reflink=always", str(flushed), str(mix))
                 patch(mix, [write for write in pending if rng.random() < 0.5])
-                found[step]["mixed", look(mix, file_system, protocol)] += 1
+                see("mixed", mix)
     return {
         "events": points,
         "found": {
@@ -266,6 +296,16 @@ def crash_everywhere(file_system: str, protocol: str, rng: random.Random, mixed:
     }
 
 
+def recheck(directory: Path, looks: int) -> None:
+    """Look again at each disk that `keep` saved."""
+    for image in sorted(directory.glob("*.img.gz")):
+        saved = json.loads(Path(str(image).replace(".img.gz", ".json")).read_text())
+        at = STORE / "kept.img"
+        at.write_bytes(gzip.decompress(image.read_bytes()))
+        seen = collections.Counter(look(at, image.name.split("-")[0], saved["protocol"]) for _ in range(looks))
+        print(f"RECHECK {image.name}: {dict(seen)}; first seen as {saved['found'][:60]}", flush=True)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--fs", nargs="*", default=list(FILE_SYSTEMS))
@@ -273,6 +313,7 @@ def main() -> int:
     parser.add_argument("--runs", type=int, default=3)
     parser.add_argument("--mixed", type=int, default=20, help="points per run to rebuild mixed disks at")
     parser.add_argument("--out", default="results-linux.json")
+    parser.add_argument("--recheck", type=Path, help="look again at the disks saved in this directory, and stop")
     arguments = parser.parse_args()
     version = f"Linux {platform.release()}, SQLite {sqlite3.sqlite_version}"
     print(version, flush=True)
@@ -285,6 +326,9 @@ def main() -> int:
     sh("mount", "-o", "loop", str(backing), str(STORE))
     results, lines = {}, [f"## {version}", ""]
     try:
+        if arguments.recheck:
+            recheck(arguments.recheck, looks=10)
+            return 0
         for file_system in arguments.fs:
             supported = sh("modprobe", file_system, check=False)
             if file_system not in Path("/proc/filesystems").read_text():
