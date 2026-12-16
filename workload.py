@@ -11,9 +11,11 @@ the disk there. `verdict` opens what a copy holds, as a restarted store would.
 
 from __future__ import annotations
 
+import json
 import os
 import random
 import sqlite3
+import subprocess
 import sys
 from contextlib import contextmanager
 from pathlib import Path
@@ -233,6 +235,37 @@ def _steps_in_helper(step, before_rename_flush):
         index_persistence._fsync = real
 
 
+# SQLite keeps state in a process for the files it has open there, so each look
+# at a copy opens the database in a process of its own, as a restart would.
+_OPEN = """
+import json, sqlite3, sys
+try:
+    connection = sqlite3.connect(sys.argv[1])
+    state = connection.execute("SELECT * FROM state").fetchone()
+    check = connection.execute("PRAGMA integrity_check").fetchone()[0]
+    connection.close()
+    print(json.dumps({"state": state, "check": check}))
+except sqlite3.Error as error:
+    print(json.dumps({"error": f"{error} [{getattr(error, 'sqlite_errorname', '')}]"}))
+"""
+
+
+def _open(database: Path) -> dict:
+    result = subprocess.run([sys.executable, "-c", _OPEN, str(database)], capture_output=True, text=True, check=False)
+    if result.returncode:
+        return {"error": f"the process ended with {result.returncode}"}
+    return json.loads(result.stdout)
+
+
+def _side_file(path: Path) -> str:
+    try:
+        return f"{path.suffix}: {len(path.read_bytes())} bytes"
+    except FileNotFoundError:
+        return f"{path.suffix}: none"
+    except OSError as error:
+        return f"{path.suffix}: unreadable ({error.errno})"
+
+
 def _content(path: Path, name: str) -> str:
     try:
         data = path.read_bytes()
@@ -261,15 +294,18 @@ def verdict(root: Path, name: str, protocol: str) -> str:
             journal_note = f"journal of {len(journal.read_bytes())} bytes"
     except OSError as error:
         journal_note = f"journal unreadable ({type(error).__name__} {error.errno})"
-    try:
-        connection = sqlite3.connect(run.database)
-        try:
-            operation, pending, current = connection.execute("SELECT * FROM state").fetchone()
-            check = connection.execute("PRAGMA integrity_check").fetchone()[0]
-        finally:
-            connection.close()
-    except (sqlite3.Error, OSError) as error:
-        return f"DATABASE does not open: {error}; {journal_note}"
+    sides = " ".join(_side_file(Path(f"{run.database}{end}")) for end in ("-wal", "-shm"))
+    opened = _open(run.database)
+    if "error" in opened:
+        again, note = _open(run.database), f"{opened['error']}; {journal_note}; {sides}"
+        if "error" not in again:
+            return f"DATABASE opens at the second try only: {note}"
+        Path(f"{run.database}-shm").unlink(missing_ok=True)
+        rebuilt = _open(run.database)
+        if "error" not in rebuilt:
+            return f"DATABASE opens once its -shm file is deleted, with {rebuilt['state']}: {note}"
+        return f"DATABASE does not open: {note}"
+    (operation, pending, current), check = opened["state"], opened["check"]
     if check != "ok":
         return f"DATABASE corrupt: {check[:60]}; {journal_note}"
     state = f"operation {operation}, {'in the log' if pending else 'not in the log'}"
