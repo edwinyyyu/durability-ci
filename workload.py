@@ -93,6 +93,8 @@ class Workload:
             "save with a flushed rename": self._save_renamed,
             "save with a flushed rename, another writer flushes between them": self._save_renamed_disturbed,
             "save into a numbered file": self._save_numbered,
+            "save with a flushed rename, file then directory": self._save_file_then_directory,
+            "save with a flushed rename, directory then file": self._save_directory_then_file,
         }[protocol.removesuffix(FULL_FLUSH)](step)
 
     def _publish(self, step, before_rename_flush=lambda: None, index: Path | None = None) -> None:
@@ -147,6 +149,14 @@ class Workload:
     def _save_renamed_disturbed(self, step) -> None:
         self._save_renamed(step, self.rewrite_and_flush_other)
 
+    def _save_file_then_directory(self, step) -> None:
+        with _both_flushed(self.index, file_first=True):
+            self._save_renamed(step)
+
+    def _save_directory_then_file(self, step) -> None:
+        with _both_flushed(self.index, file_first=False):
+            self._save_renamed(step)
+
     def _save_numbered(self, step) -> None:
         connection = self._connect()
         self._commit(connection, "operation = 'new', pending = 1")
@@ -166,6 +176,22 @@ class Workload:
         self._commit(connection, "pending = pending")
         step("log trimmed, another transaction committed")
         connection.close()
+
+
+@contextmanager
+def _both_flushed(index: Path, file_first: bool):
+    """Make the helper flush the renamed file beside its directory, not the directory alone."""
+    real = index_persistence._flush_path
+
+    def flush_both(path: Path) -> None:
+        for each in (index, path) if file_first else (path, index):
+            real(each)
+
+    index_persistence._flush_path = flush_both
+    try:
+        yield
+    finally:
+        index_persistence._flush_path = real
 
 
 @contextmanager

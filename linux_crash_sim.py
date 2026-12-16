@@ -53,6 +53,8 @@ PROTOCOLS = [
     "save with a flushed rename",
     "save with a flushed rename, another writer flushes between them",
     "save into a numbered file",
+    "save with a flushed rename, file then directory",
+    "save with a flushed rename, directory then file",
 ]
 
 
@@ -237,6 +239,7 @@ def crash_everywhere(file_system: str, protocol: str, rng: random.Random, mixed:
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--fs", nargs="*", default=list(FILE_SYSTEMS))
+    parser.add_argument("--only", default="", help="run the protocols whose name contains this")
     parser.add_argument("--runs", type=int, default=3)
     parser.add_argument("--mixed", type=int, default=20, help="points per run to rebuild mixed disks at")
     parser.add_argument("--out", default="results-linux.json")
@@ -257,7 +260,7 @@ def main() -> int:
             if file_system not in Path("/proc/filesystems").read_text():
                 lines.append(f"{file_system}: not supported by this kernel ({supported.stderr.strip()})")
                 continue
-            for protocol in PROTOCOLS:
+            for protocol in [name for name in PROTOCOLS if arguments.only in name]:
                 started = time.time()
                 total: dict = collections.defaultdict(collections.Counter)
                 events = collections.Counter()

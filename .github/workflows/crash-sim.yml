@@ -6,6 +6,9 @@ on:
       systems:
         description: "Systems to run: any of windows, linux, macos"
         default: "windows linux macos"
+      only:
+        description: "Linux: run the protocols whose name contains this"
+        default: ""
   push:
     branches: [main]
 
@@ -49,7 +52,7 @@ jobs:
           sudo apt-get install -qy nbd-client xfsprogs btrfs-progs dosfstools exfatprogs
           sudo modprobe nbd || { sudo apt-get install -qy "linux-modules-extra-$(uname -r)" && sudo modprobe nbd; }
       - name: Simulate power loss at every point
-        run: sudo python3 linux_crash_sim.py --runs 3 --out results-linux.json
+        run: sudo python3 linux_crash_sim.py --runs 3 --only "${{ inputs.only }}" --out results-linux.json
       - uses: actions/upload-artifact@v4
         if: always()
         with:
