@@ -631,14 +631,15 @@ def protocol_case(protocol: str, at: str):
 
 
 PUBLISHED = ["temp file flushed", "renamed", "published"]
+TRIM_ON_DISK = "log trimmed, another transaction committed"
 PROTOCOL_STEPS = [
     *(("publish", step) for step in PUBLISHED),
     ("publish in a new directory", "published"),
     ("SQLite commits only", "operation committed"),
     ("SQLite commits only", "operation committed, another file flushed"),
-    *(("save with a flushed rename", step) for step in ["operation committed", *PUBLISHED, "log trimmed"]),
+    *(("save with a flushed rename", step) for step in ["operation committed", *PUBLISHED, "log trimmed", TRIM_ON_DISK]),
     ("save with a flushed rename, another writer flushes between them", "renamed"),
-    *(("save into a numbered file", step) for step in ["numbered file flushed", "log trimmed"]),
+    *(("save into a numbered file", step) for step in ["numbered file flushed", "log trimmed", TRIM_ON_DISK]),
 ]
 
 

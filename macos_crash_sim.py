@@ -27,6 +27,7 @@ import workload
 
 FILE_SYSTEMS = {"APFS": "APFS", "HFS+": "HFS+J", "exFAT": "ExFAT", "FAT32": "MS-DOS FAT32"}
 PUBLISHED = ["temp file flushed", "renamed", "published"]
+TRIM_ON_DISK = "log trimmed, another transaction committed"
 CASES = [
     *(("publish", step) for step in PUBLISHED),
     ("publish in a new directory", "published"),
@@ -35,11 +36,11 @@ CASES = [
     ("publish without the flush before the rename", "renamed, data not flushed, another file flushed"),
     ("SQLite commits only", "operation committed"),
     ("SQLite commits only", "operation committed, another file flushed"),
-    *(("save with a flushed rename", step) for step in ["operation committed", *PUBLISHED, "log trimmed"]),
+    *(("save with a flushed rename", step) for step in ["operation committed", *PUBLISHED, "log trimmed", TRIM_ON_DISK]),
     ("save with a flushed rename, another writer flushes between them", "renamed"),
     *(
         ("save into a numbered file", step)
-        for step in ["numbered file flushed", "published", "log trimmed"]
+        for step in ["numbered file flushed", "published", "log trimmed", TRIM_ON_DISK]
     ),
     *(
         (protocol + workload.FULL_FLUSH, step)
@@ -48,6 +49,8 @@ CASES = [
             ("save with a flushed rename", "operation committed"),
             ("save with a flushed rename", "log trimmed"),
             ("save into a numbered file", "log trimmed"),
+            ("save with a flushed rename", TRIM_ON_DISK),
+            ("save into a numbered file", TRIM_ON_DISK),
         ]
     ),
 ]

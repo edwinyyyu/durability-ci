@@ -138,6 +138,10 @@ class Workload:
         self._publish(step, before_rename_flush)
         self._commit(connection, "pending = 0")
         step("log trimmed")
+        # SQLite leaves the deletion of its journal, which is the commit, unflushed.
+        # A later transaction flushes it, so that the trim is on the disk.
+        self._commit(connection, "pending = pending")
+        step("log trimmed, another transaction committed")
         connection.close()
 
     def _save_renamed_disturbed(self, step) -> None:
@@ -157,6 +161,10 @@ class Workload:
         step("published")
         self._commit(connection, "pending = 0, current = 1")
         step("log trimmed")
+        # SQLite leaves the deletion of its journal, which is the commit, unflushed.
+        # A later transaction flushes it, so that the trim is on the disk.
+        self._commit(connection, "pending = pending")
+        step("log trimmed, another transaction committed")
         connection.close()
 
 
