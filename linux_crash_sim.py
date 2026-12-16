@@ -183,7 +183,10 @@ def look(image: Path, file_system: str, protocol: str) -> str:
     try:
         return workload.verdict(at, "run", protocol)
     finally:
-        sh("umount", str(at))
+        for attempt in range(20):  # something on the machine can look at a new mount
+            if sh("umount", str(at), check=attempt == 19).returncode == 0:
+                break
+            time.sleep(0.25)
         if file_system == "btrfs":
             sh("btrfs", "device", "scan", "--forget", check=False)
 

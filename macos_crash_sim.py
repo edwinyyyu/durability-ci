@@ -90,7 +90,7 @@ def main() -> int:
     for file_system in arguments.fs:
         image, live, check = work / "live.dmg", work / "live", work / "check"
         image.unlink(missing_ok=True)
-        hdiutil("create", "-size", "128m", "-fs", FILE_SYSTEMS[file_system], "-volname", "CRASH", str(image))
+        hdiutil("create", "-size", "320m", "-fs", FILE_SYSTEMS[file_system], "-volname", "CRASH", str(image))
         device = attach(image, live)
         rng = random.Random(20261215)
         plan = [(case, f"t{trial}c{number}") for trial in range(arguments.trials) for number, case in enumerate(CASES)]
