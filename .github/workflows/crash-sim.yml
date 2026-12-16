@@ -26,8 +26,10 @@ jobs:
       - uses: actions/checkout@v4
       - name: Simulate power loss
         shell: pwsh
+        env:
+          INDEX_BYTES: 32768  # every file of every case is on one 64 MiB disk
         run: |
-          python crash_sim.py --fs ${{ matrix.fs }} --trials 8 --only "SQLite commit, |protocol: " --out results-${{ matrix.os }}-${{ matrix.fs }}.json
+          python crash_sim.py --fs ${{ matrix.fs }} --trials 8 --only "protocol: " --out results-${{ matrix.os }}-${{ matrix.fs }}.json
       - uses: actions/upload-artifact@v4
         if: always()
         with:

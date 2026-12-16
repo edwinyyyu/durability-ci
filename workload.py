@@ -11,6 +11,7 @@ the disk there. `verdict` opens what a copy holds, as a restarted store would.
 
 from __future__ import annotations
 
+import os
 import random
 import sqlite3
 import sys
@@ -19,7 +20,7 @@ from pathlib import Path
 
 import index_persistence
 
-INDEX_BYTES = 256 * 1024
+INDEX_BYTES = int(os.environ.get("INDEX_BYTES", 256 * 1024))
 FULL_FLUSH = ", fullfsync on"
 
 
