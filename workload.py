@@ -300,7 +300,10 @@ def verdict(root: Path, name: str, protocol: str) -> str:
         again, note = _open(run.database), f"{opened['error']}; {journal_note}; {sides}"
         if "error" not in again:
             return f"DATABASE opens at the second try only: {note}"
-        Path(f"{run.database}-shm").unlink(missing_ok=True)
+        try:
+            Path(f"{run.database}-shm").unlink(missing_ok=True)
+        except OSError as error:
+            return f"DATABASE does not open, and -shm cannot be deleted ({error.strerror}): {note}"
         rebuilt = _open(run.database)
         if "error" not in rebuilt:
             return f"DATABASE opens once its -shm file is deleted, with {rebuilt['state']}: {note}"

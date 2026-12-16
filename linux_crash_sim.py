@@ -183,10 +183,23 @@ def patch(path: Path, writes: list) -> None:
             image.write(data)
 
 
+REPAIR = {"vfat": ["fsck.vfat", "-a"], "exfat": ["fsck.exfat", "-y"]}
+
+
 def look(image: Path, file_system: str, protocol: str) -> str:
+    """What the store finds after a restart, and, if that is not usable, after a repair of the file system."""
+    found = look_once(image, file_system, protocol, repair=False)
+    if file_system not in REPAIR or found.startswith("ok"):
+        return found
+    return f"{found} || after a repair: {look_once(image, file_system, protocol, repair=True)}"
+
+
+def look_once(image: Path, file_system: str, protocol: str, repair: bool) -> str:
     """Mount a copy of `image` as a restart would, and say what the store finds."""
     check, at = STORE / "check.img", WORK / "check"
     sh("cp", "--reflink=always", str(image), str(check))
+    if repair:
+        sh(*REPAIR[file_system], str(check), check=False)
     at.mkdir(exist_ok=True)
     mounted = sh("mount", "-o", "loop", *FILE_SYSTEMS[file_system][2], str(check), str(at), check=False)
     if mounted.returncode:

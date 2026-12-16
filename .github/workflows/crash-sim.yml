@@ -9,6 +9,9 @@ on:
       only:
         description: "Run the protocols whose name contains one of these, separated by |"
         default: ""
+      linux_fs:
+        description: "Linux: the file systems, separated by spaces"
+        default: ""
   push:
     branches: [main]
 
@@ -52,7 +55,7 @@ jobs:
           sudo apt-get install -qy nbd-client xfsprogs btrfs-progs dosfstools exfatprogs
           sudo modprobe nbd || { sudo apt-get install -qy "linux-modules-extra-$(uname -r)" && sudo modprobe nbd; }
       - name: Simulate power loss at every point
-        run: sudo python3 linux_crash_sim.py --runs 3 --only "${{ inputs.only }}" --out results-linux.json
+        run: sudo python3 linux_crash_sim.py --runs 3 --only "${{ inputs.only }}" ${{ inputs.linux_fs && format('--fs {0}', inputs.linux_fs) }} --out results-linux.json
       - uses: actions/upload-artifact@v4
         if: always()
         with:
