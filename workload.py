@@ -45,6 +45,7 @@ class Workload:
     def __init__(self, root: Path, name: str) -> None:
         self.index = root / "index" / f"{name}.idx"
         self.numbered = [root / "index" / f"{name}.{number}.idx" for number in (0, 1)]
+        self.aside = root / "index" / f"{name}.old"
         self.fresh = root / f"{name}.fresh" / "inner"
         self.database = root / "databases" / f"{name}.db"
         self.other = root / "elsewhere" / "other.bin"
@@ -110,6 +111,9 @@ class Workload:
             "save with a flushed rename, file then directory": self._save_file_then_directory,
             "save with a flushed rename, directory then file": self._save_directory_then_file,
             "publish in a new directory, its creation not flushed": self._publish_in_unflushed_directory,
+            "save holding the old index open": self._save_holding_old,
+            "save with the old index set aside": self._save_old_set_aside,
+            "save into a numbered file, another writer flushes first": self._save_numbered_disturbed,
         }[name](step)
 
     def _publish(self, step, before_rename_flush=lambda: None, index: Path | None = None) -> None:
@@ -167,6 +171,63 @@ class Workload:
 
     def _save_renamed_disturbed(self, step) -> None:
         self._save_renamed(step, self.rewrite_and_flush_other)
+
+    # Three ways to keep the old index on the disk until the new one is safe. In
+    # each, another writer flushes a file at the moment that damages a rename
+    # over the old index on FAT32 and exFAT.
+
+    def _save_holding_old(self, step) -> None:
+        """Linux and macOS: an open file keeps its blocks after a rename over it."""
+        with open(self.index, "rb"), _both_flushed(self.index, file_first=True):
+            self._save_renamed(step, self.rewrite_and_flush_other)
+
+    def _save_old_set_aside(self, step) -> None:
+        connection = self._connect()
+        self._commit(connection, "operation = 'new', pending = 1")
+        step("operation committed")
+        temp = self.index.with_suffix(".tmp")
+        with open(temp, "wb") as stream:
+            stream.write(payload(self.name + ":new"))
+            stream.flush()
+            index_persistence._fsync(stream.fileno())
+        step("temp file flushed")
+        self.index.rename(self.aside)
+        self.rewrite_and_flush_other()
+        step("old index set aside")
+        temp.rename(self.index)
+        self.rewrite_and_flush_other()
+        step("renamed")
+        index_persistence._flush_path(self.index)
+        if sys.platform != "win32":
+            index_persistence._flush_path(self.index.parent)
+        step("published")
+        self._commit(connection, "pending = 0")
+        step("log trimmed")
+        self.aside.unlink()
+        self.rewrite_and_flush_other()
+        step("old index deleted")
+        connection.close()
+
+    def _save_numbered_disturbed(self, step) -> None:
+        connection = self._connect()
+        self._commit(connection, "operation = 'new', pending = 1")
+        step("operation committed")
+        with open(self.numbered[1], "wb") as stream:
+            stream.write(payload(self.name + ":new"))
+            stream.flush()
+            self.rewrite_and_flush_other()
+            step("numbered file written")
+            index_persistence._fsync(stream.fileno())
+        if sys.platform != "win32":
+            index_persistence._flush_path(self.numbered[1].parent)
+        self.rewrite_and_flush_other()
+        step("published")
+        self._commit(connection, "pending = 0, current = 1")
+        step("log trimmed")
+        self.numbered[0].unlink()
+        self.rewrite_and_flush_other()
+        step("old index deleted")
+        connection.close()
 
     def _save_file_then_directory(self, step) -> None:
         with _both_flushed(self.index, file_first=True):
@@ -315,6 +376,10 @@ def verdict(root: Path, name: str, protocol: str) -> str:
     if protocol == "SQLite commits only":
         return f"ok: {state}"
     content = _content(run.numbered[current] if "numbered" in protocol else run.index, name)
+    if "set aside" in protocol and content not in ("old", "new"):
+        for other in (run.aside, run.index.with_suffix(".tmp")):  # what a load would fall back to
+            if (content := _content(other, name)) in ("old", "new"):
+                break
     if content not in ("old", "new"):
         return f"INDEX unusable: {content}; {state}"
     if operation == "new" and not pending and content == "old":
