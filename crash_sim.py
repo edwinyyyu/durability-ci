@@ -641,6 +641,11 @@ PROTOCOL_STEPS = [
     ("save with a flushed rename, another writer flushes between them", "renamed"),
     *(("save into a numbered file", step) for step in ["numbered file flushed", "log trimmed", TRIM_ON_DISK]),
     *(
+        ("save with a flushed rename" + workload.SETTING + "journal_mode=WAL", step)
+        for step in ["operation committed", *PUBLISHED, "log trimmed", TRIM_ON_DISK]
+    ),
+    ("save with a flushed rename, another writer flushes between them, set journal_mode=WAL", "renamed"),
+    *(
         (protocol + workload.SETTING + setting, step)
         for setting in ["journal_mode=PERSIST", "journal_mode=TRUNCATE", "journal_mode=WAL", "synchronous=EXTRA"]
         for protocol, steps in {

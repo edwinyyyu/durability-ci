@@ -56,6 +56,9 @@ PROTOCOLS = [
     "save with a flushed rename, file then directory",
     "save with a flushed rename, directory then file",
     "publish in a new directory, its creation not flushed",
+    "save with a flushed rename, set journal_mode=WAL",
+    "save with a flushed rename, another writer flushes between them, set journal_mode=WAL",
+    "save with a flushed rename, file then directory, set journal_mode=WAL",
     *(
         protocol + workload.SETTING + setting
         for setting in ["journal_mode=PERSIST", "journal_mode=TRUNCATE", "journal_mode=WAL", "synchronous=EXTRA"]

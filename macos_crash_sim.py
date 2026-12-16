@@ -55,6 +55,12 @@ CASES = [
     ),
     ("publish in a new directory, its creation not flushed", "published"),
     *(
+        ("save with a flushed rename" + workload.SETTING + "journal_mode=WAL" + full, step)
+        for full in ["", workload.FULL_FLUSH]
+        for step in ["operation committed", *PUBLISHED, "log trimmed", TRIM_ON_DISK]
+    ),
+    ("save with a flushed rename, another writer flushes between them, set journal_mode=WAL" + workload.FULL_FLUSH, "renamed"),
+    *(
         ("SQLite commits only" + workload.SETTING + setting + full, step)
         for setting in ["journal_mode=PERSIST", "journal_mode=TRUNCATE", "journal_mode=WAL"]
         for full in ["", workload.FULL_FLUSH]
