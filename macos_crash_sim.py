@@ -69,8 +69,35 @@ CASES = [
 ]
 
 
-class Stop(Exception):
-    pass
+# SQLite keeps state for each file it has open in a process, and in WAL mode maps
+# one into memory. A process that outlives a disk image would carry that over to
+# the next one, so every run and every look at a copy has a process of its own.
+
+
+def child(action: str, root: str, name: str, protocol: str, *rest: str) -> None:
+    if action == "verdict":
+        print(workload.verdict(Path(root), name, protocol))
+        return
+    if action == "create":
+        workload.Workload(Path(root), name).create(protocol)
+        return
+    at, image, clone = rest
+
+    def step(label: str) -> None:
+        if label == at:
+            subprocess.run(["cp", "-c", image, clone], check=True)
+            os._exit(0)  # leaves the database as it is
+
+    workload.Workload(Path(root), name).run(protocol, step)
+
+
+def in_child(*arguments: object) -> str:
+    result = subprocess.run(
+        [sys.executable, __file__, "--child", *map(str, arguments)], capture_output=True, text=True, check=False
+    )
+    if result.returncode:
+        return f"PROCESS ended with {result.returncode}: {result.stderr.strip()[-120:]}"
+    return result.stdout.strip()
 
 
 def hdiutil(*arguments: str) -> bytes:
@@ -111,7 +138,7 @@ def main() -> int:
         plan = [(case, f"t{trial}c{number}") for trial in range(arguments.trials) for number, case in enumerate(CASES)]
         rng.shuffle(plan)
         for (protocol, _), name in plan:
-            workload.Workload(live, name).create(protocol)
+            in_child("create", live, name, protocol)
         hdiutil("detach", device)
         device = attach(image, live)
         os.sync()
@@ -120,14 +147,8 @@ def main() -> int:
         for (protocol, at), name in plan:
             clone = work / f"{name}.dmg"
 
-            def step(label: str) -> None:
-                if label == at:
-                    subprocess.run(["cp", "-c", str(image), str(clone)], check=True)
-                    raise Stop
-
-            try:
-                workload.Workload(live, name).run(protocol, step)
-            except Stop:
+            in_child("run", live, name, protocol, at, image, clone)
+            if clone.exists():
                 clones.append((protocol, at, name, clone))
             time.sleep(rng.uniform(0.02, 0.2))
         assert len(clones) == len(plan), "a step was not reached"
@@ -139,7 +160,7 @@ def main() -> int:
             except RuntimeError as error:
                 found[protocol, at][f"FILE SYSTEM does not mount: {str(error)[-120:]}"] += 1
             else:
-                found[protocol, at][workload.verdict(check, name, protocol)] += 1
+                found[protocol, at][in_child("verdict", check, name, protocol)] += 1
                 hdiutil("detach", "-force", device)
             clone.unlink()
         image.unlink()
@@ -159,4 +180,7 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    if sys.argv[1:2] == ["--child"]:
+        child(*sys.argv[2:])
+    else:
+        sys.exit(main())
