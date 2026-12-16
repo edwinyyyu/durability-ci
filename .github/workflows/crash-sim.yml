@@ -2,6 +2,10 @@ name: crash-sim
 
 on:
   workflow_dispatch:
+    inputs:
+      systems:
+        description: "Systems to run: any of windows, linux, macos"
+        default: "windows linux macos"
   push:
     branches: [main]
 
@@ -9,22 +13,58 @@ permissions:
   contents: read
 
 jobs:
-  simulate:
+  windows:
+    if: github.event_name == 'push' || contains(inputs.systems, 'windows')
     strategy:
       fail-fast: false
       matrix:
         os: [windows-2022, windows-2025]
         fs: [NTFS, exFAT, FAT32]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
       - name: Simulate power loss
         shell: pwsh
-        run: python crash_sim.py --fs ${{ matrix.fs }} --trials 8 --only "SQLite commit" --out results-${{ matrix.os }}-${{ matrix.fs }}.json
+        run: python crash_sim.py --fs ${{ matrix.fs }} --trials 8 --only "SQLite commit, |protocol: " --out results-${{ matrix.os }}-${{ matrix.fs }}.json
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: results-${{ matrix.os }}-${{ matrix.fs }}
           path: results-*.json
+          if-no-files-found: ignore
+
+  linux:
+    if: github.event_name == 'push' || contains(inputs.systems, 'linux')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install the file system tools and the network block device
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -qy nbd-client xfsprogs btrfs-progs dosfstools exfatprogs
+          sudo modprobe nbd || { sudo apt-get install -qy "linux-modules-extra-$(uname -r)" && sudo modprobe nbd; }
+      - name: Simulate power loss at every point
+        run: sudo python3 linux_crash_sim.py --runs 3 --out results-linux.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: results-linux
+          path: results-linux.json
+          if-no-files-found: ignore
+
+  macos:
+    if: github.event_name == 'push' || contains(inputs.systems, 'macos')
+    runs-on: macos-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Simulate power loss
+        run: python3 macos_crash_sim.py --work "$RUNNER_TEMP/crashsim" --trials 8 --out results-macos.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: results-macos
+          path: results-macos.json
           if-no-files-found: ignore

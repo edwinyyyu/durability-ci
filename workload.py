@@ -1,0 +1,231 @@
+"""What the SQLite vector store writes around a save, and what a restart finds.
+
+The store commits an operation to SQLite, saves the index, and then commits the
+trim: from then on the operation's vector is in the saved index alone. The index
+is written through `index_persistence.py`, a copy of the helper in MemMachine
+pull request 1460.
+
+`Workload.run` calls `step(label)` after each stage, so that a harness can copy
+the disk there. `verdict` opens what a copy holds, as a restarted store would.
+"""
+
+from __future__ import annotations
+
+import random
+import sqlite3
+import sys
+from contextlib import contextmanager
+from pathlib import Path
+
+import index_persistence
+
+INDEX_BYTES = 256 * 1024
+FULL_FLUSH = ", fullfsync on"
+
+
+def payload(label: str, size: int = INDEX_BYTES) -> bytes:
+    return random.Random(label).randbytes(size)
+
+
+class Workload:
+    """The files of one run, named after `name`, under `root`."""
+
+    def __init__(self, root: Path, name: str) -> None:
+        self.index = root / "index" / f"{name}.idx"
+        self.numbered = [root / "index" / f"{name}.{number}.idx" for number in (0, 1)]
+        self.fresh = root / f"{name}.fresh" / "inner"
+        self.database = root / "databases" / f"{name}.db"
+        self.other = root / "elsewhere" / "other.bin"
+        self.name = name
+        self.full_flush = False
+
+    def _connect(self) -> sqlite3.Connection:
+        connection = sqlite3.connect(self.database)
+        if self.full_flush:
+            connection.execute("PRAGMA fullfsync = ON")
+        return connection
+
+    def create(self) -> None:
+        for directory in (self.index.parent, self.database.parent, self.other.parent):
+            directory.mkdir(parents=True, exist_ok=True)
+        self.index.write_bytes(payload(self.name + ":old"))
+        self.numbered[0].write_bytes(payload(self.name + ":old"))
+        if not self.other.exists():
+            self.other.write_bytes(payload("other", 4096))
+        connection = sqlite3.connect(self.database)
+        connection.execute(
+            "CREATE TABLE state (operation TEXT, pending INTEGER, current INTEGER)"
+        )
+        connection.execute("CREATE TABLE filler (id INTEGER PRIMARY KEY, data BLOB)")
+        connection.execute("INSERT INTO state VALUES ('old', 0, 0)")
+        self._fill(connection, "old")
+        connection.commit()
+        connection.close()
+
+    def _fill(self, connection: sqlite3.Connection, label: str) -> None:
+        connection.executemany(
+            "INSERT INTO filler (data) VALUES (?)",
+            [(payload(f"{self.name}{label}{number}", 4096),) for number in range(8)],
+        )
+
+    def _commit(self, connection: sqlite3.Connection, change: str) -> None:
+        connection.execute(f"UPDATE state SET {change}")
+        self._fill(connection, change)
+        connection.commit()
+
+    def rewrite_and_flush_other(self) -> None:
+        """What a save or commit of another partition does to the same volume."""
+        with open(self.other, "r+b") as other:
+            other.write(payload(self.name + "other", 4096))
+            other.flush()
+            index_persistence._fsync(other.fileno())
+
+    def run(self, protocol: str, step) -> None:
+        """Run `protocol`. With `FULL_FLUSH` after its name, SQLite flushes with F_FULLFSYNC on macOS."""
+        self.full_flush = protocol.endswith(FULL_FLUSH)
+        {
+            "publish": self._publish,
+            "publish in a new directory": self._publish_in_new_directory,
+            "publish without the flush after the rename": self._publish_unflushed_rename,
+            "publish without the flush before the rename": self._publish_unflushed_data,
+            "SQLite commits only": self._commits,
+            "save with a flushed rename": self._save_renamed,
+            "save with a flushed rename, another writer flushes between them": self._save_renamed_disturbed,
+            "save into a numbered file": self._save_numbered,
+        }[protocol.removesuffix(FULL_FLUSH)](step)
+
+    def _publish(self, step, before_rename_flush=lambda: None, index: Path | None = None) -> None:
+        index = index or self.index
+        with _steps_in_helper(step, before_rename_flush):
+            with index_persistence.index_file_replacement(index) as temp:
+                temp.write_bytes(payload(self.name + ":new"))
+        step("published")
+
+    def _publish_in_new_directory(self, step) -> None:
+        index_persistence.create_index_directory(self.fresh)
+        self._publish(step, index=self.fresh / "i.idx")
+
+    def _publish_unflushed_rename(self, step) -> None:
+        temp = self.index.with_suffix(".tmp")
+        with open(temp, "wb") as stream:
+            stream.write(payload(self.name + ":new"))
+            stream.flush()
+            index_persistence._fsync(stream.fileno())
+        temp.replace(self.index)
+        step("renamed, not flushed")
+
+    def _publish_unflushed_data(self, step) -> None:
+        temp = self.index.with_suffix(".tmp")
+        temp.write_bytes(payload(self.name + ":new"))
+        temp.replace(self.index)
+        step("renamed, data not flushed")
+        self.rewrite_and_flush_other()
+        step("renamed, data not flushed, another file flushed")
+
+    def _commits(self, step) -> None:
+        connection = self._connect()
+        self._commit(connection, "operation = 'new', pending = 1")
+        step("operation committed")
+        self.rewrite_and_flush_other()
+        step("operation committed, another file flushed")
+        connection.close()
+
+    def _save_renamed(self, step, before_rename_flush=lambda: None) -> None:
+        connection = self._connect()
+        self._commit(connection, "operation = 'new', pending = 1")
+        step("operation committed")
+        self._publish(step, before_rename_flush)
+        self._commit(connection, "pending = 0")
+        step("log trimmed")
+        connection.close()
+
+    def _save_renamed_disturbed(self, step) -> None:
+        self._save_renamed(step, self.rewrite_and_flush_other)
+
+    def _save_numbered(self, step) -> None:
+        connection = self._connect()
+        self._commit(connection, "operation = 'new', pending = 1")
+        step("operation committed")
+        with open(self.numbered[1], "wb") as stream:
+            stream.write(payload(self.name + ":new"))
+            stream.flush()
+            index_persistence._fsync(stream.fileno())
+        step("numbered file flushed")
+        if sys.platform != "win32":
+            index_persistence._flush_path(self.numbered[1].parent)
+        step("published")
+        self._commit(connection, "pending = 0, current = 1")
+        step("log trimmed")
+        connection.close()
+
+
+@contextmanager
+def _steps_in_helper(step, before_rename_flush):
+    """Call `step` around the helper's two flushes, which run in the real helper."""
+    real, calls = index_persistence._fsync, []
+
+    def stepping(fd: int) -> None:
+        calls.append(fd)
+        if len(calls) == 2:
+            index_persistence._fsync = real
+            before_rename_flush()
+            step("renamed")
+        real(fd)
+        if len(calls) == 1:
+            step("temp file flushed")
+
+    index_persistence._fsync = stepping
+    try:
+        yield
+    finally:
+        index_persistence._fsync = real
+
+
+def _content(path: Path, name: str) -> str:
+    try:
+        data = path.read_bytes()
+    except FileNotFoundError:
+        return "missing"
+    except OSError as error:
+        return f"unreadable ({type(error).__name__} {error.errno})"
+    for label in ("old", "new"):
+        if data == payload(f"{name}:{label}"):
+            return label
+    if not data:
+        return "empty"
+    return "zeros" if data.count(0) == len(data) else "other bytes"
+
+
+def verdict(root: Path, name: str, protocol: str) -> str:
+    """What a restarted store finds. Starts with "ok" if nothing is lost or unusable."""
+    run, protocol = Workload(root, name), protocol.removesuffix(FULL_FLUSH)
+    if protocol.startswith("publish"):
+        path = run.fresh / "i.idx" if "new directory" in protocol else run.index
+        return f"index {_content(path, name)}"
+    journal = Path(f"{run.database}-journal")
+    journal_note = "no journal"
+    try:
+        if journal.exists():
+            journal_note = f"journal of {len(journal.read_bytes())} bytes"
+    except OSError as error:
+        journal_note = f"journal unreadable ({type(error).__name__} {error.errno})"
+    try:
+        connection = sqlite3.connect(run.database)
+        try:
+            operation, pending, current = connection.execute("SELECT * FROM state").fetchone()
+            check = connection.execute("PRAGMA integrity_check").fetchone()[0]
+        finally:
+            connection.close()
+    except (sqlite3.Error, OSError) as error:
+        return f"DATABASE does not open: {error}; {journal_note}"
+    if check != "ok":
+        return f"DATABASE corrupt: {check[:60]}; {journal_note}"
+    state = f"operation {operation}, {'in the log' if pending else 'not in the log'}"
+    if protocol == "SQLite commits only":
+        return f"ok: {state}"
+    content = _content(run.numbered[current] if "numbered" in protocol else run.index, name)
+    if content not in ("old", "new"):
+        return f"INDEX unusable: {content}; {state}"
+    if operation == "new" and not pending and content == "old":
+        return f"VECTOR lost: index {content}; {state}"
+    return f"ok: index {content}; {state}"

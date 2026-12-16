@@ -36,6 +36,9 @@ import subprocess
 import sys
 import time
 import zlib
+from pathlib import Path
+
+import workload
 
 DISK_MEBIBYTES = 64
 DISK_BYTES = DISK_MEBIBYTES * 1024 * 1024
@@ -602,8 +605,46 @@ def case_commit_new_file_elsewhere_commit(name: str, disk: Disk) -> tuple[dict, 
     return _database(name), image, copy, {}
 
 
+class Stop(Exception):
+    pass
+
+
+def protocol_case(protocol: str, at: str):
+    """Run one of workload.py's protocols, which call the real helper, and copy the disk at step `at`."""
+
+    def case(name: str, disk: Disk) -> tuple[dict, bytes, dict, dict]:
+        copied = []
+
+        def step(label: str) -> None:
+            if label == at:
+                copied.append(disk.snapshot())
+                raise Stop
+
+        try:
+            workload.Workload(Path(LETTER + ":\\"), name).run(protocol, step)
+        except Stop:
+            pass
+        (image, copy), = copied
+        return {"kind": "protocol", "name": name, "protocol": protocol}, image, copy, {}
+
+    return case
+
+
+PUBLISHED = ["temp file flushed", "renamed", "published"]
+PROTOCOL_STEPS = [
+    *(("publish", step) for step in PUBLISHED),
+    ("publish in a new directory", "published"),
+    ("SQLite commits only", "operation committed"),
+    ("SQLite commits only", "operation committed, another file flushed"),
+    *(("save with a flushed rename", step) for step in ["operation committed", *PUBLISHED, "log trimmed"]),
+    ("save with a flushed rename, another writer flushes between them", "renamed"),
+    *(("save into a numbered file", step) for step in ["numbered file flushed", "log trimmed"]),
+]
+
+
 # Each case: its sequence, and the file that must exist with old content beforehand.
 CASES = {
+    **{f"protocol: {protocol}; copied after: {at}": (protocol_case(protocol, at), "protocol") for protocol, at in PROTOCOL_STEPS},
     "SQLite commit, nothing after": (case_commit, "database"),
     "SQLite commit, then write and flush a new file in another directory": (
         case_commit_then_new_file_elsewhere,
@@ -770,6 +811,8 @@ def examine_database(path: str) -> str:
 
 
 def examine(letter: str, expected: dict) -> str:
+    if expected["kind"] == "protocol":
+        return workload.verdict(Path(f"{letter}:\\"), expected["name"], expected["protocol"])
     if expected["kind"] == "database":
         return examine_database(f"{letter}:\\databases\\{expected['path']}")
     directory = letter + ":\\index\\"
@@ -824,13 +867,13 @@ def main() -> int:
     parser.add_argument("--fs", default="NTFS")
     parser.add_argument("--trials", type=int, default=8)
     parser.add_argument("--out", default="results.json")
-    parser.add_argument("--only", default="", help="run the cases whose name contains this")
+    parser.add_argument("--only", default="", help="run the cases whose name contains one of these parts, separated by |")
     arguments = parser.parse_args()
 
     version = subprocess.run(["cmd", "/c", "ver"], capture_output=True, text=True).stdout.strip()
     print("Windows:", version, "| file system:", arguments.fs, flush=True)
     print("SQLite:", sqlite3.sqlite_version, flush=True)
-    for case in [case for case in CASES if arguments.only not in case]:
+    for case in [case for case in CASES if not any(part in case for part in arguments.only.split("|"))]:
         del CASES[case]
 
     disk_number, footer = create_base_disk(arguments.fs)
@@ -851,7 +894,9 @@ def main() -> int:
     # Files that a rename replaces exist, with their old content, before anything runs.
     for case, name in plan:
         suffix = CASES[case][1]
-        if suffix == "database":
+        if suffix == "protocol":
+            workload.Workload(Path(LETTER + ":\\"), name).create()
+        elif suffix == "database":
             create_database(f"{DATABASES}\\{name}.db")
         elif suffix:
             with open(_path(name + suffix), "wb") as target:
@@ -886,7 +931,7 @@ def main() -> int:
     baseline_bad = [
         name
         for case, name in plan
-        if CASES[case][1] not in (None, "database")
+        if CASES[case][1] not in (None, "database", "protocol")
         and _read(f"{letter}:\\index\\{name}{CASES[case][1]}") != payload(name + ":old")
     ]
     baseline_bad += [
