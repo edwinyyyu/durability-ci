@@ -89,9 +89,9 @@ def _turbovec_content(path: Path, protocol: str) -> str:
     """Whether the index that turbovec loads is exactly the old or the new one."""
     from turbovec import IdMapIndex
 
-    if not path.exists():
-        return "missing"
     try:
+        if not path.exists():
+            return "missing"
         index = IdMapIndex.load(str(path))
     except BaseException as error:  # a panic in turbovec is not an Exception
         return f"does not load ({type(error).__name__}: {str(error)[:70]})"
