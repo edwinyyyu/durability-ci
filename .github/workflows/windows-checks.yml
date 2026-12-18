@@ -1,0 +1,36 @@
+name: windows-checks
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - windows_checks.py
+      - index_persistence.py
+      - .github/workflows/windows-checks.yml
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2022, windows-2025]
+        python: ["3.12", "3.13", "3.14"]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Run the calls and compare them with what the helper's text says of Windows
+        run: python windows_checks.py --expect-windows --out results-windows-checks-${{ matrix.os }}-py${{ matrix.python }}.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: results-windows-checks-${{ matrix.os }}-py${{ matrix.python }}
+          path: results-windows-checks-*.json
+          if-no-files-found: ignore

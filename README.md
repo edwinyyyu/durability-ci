@@ -33,6 +33,11 @@ durably".
   USearch, an index that a simulated power failure left unreadable on FAT32.
 - `selftest.py`: runs some of the sequences in a directory with no simulated
   power failure, and prints what `verdict` finds after each step.
+- `windows_checks.py`: runs the calls that the helper relies on and records
+  what each did: a rename over a file that `os.open` holds open, `os.fsync`
+  through a read-only and a read-write descriptor, and `os.open` on a
+  directory. With `--expect-windows` it fails if a result differs from what the
+  helper's text says of Windows.
 
 Controls leave a flush out, to show that a copy can miss a change that was not
 flushed.
@@ -50,6 +55,11 @@ hand, with these inputs:
 
 The Windows job runs on Windows Server 2022 and 2025, with NTFS, exFAT, and
 FAT32 on each. Each job uploads its results as a `results-*.json` artifact.
+
+The workflow `.github/workflows/windows-checks.yml` runs `windows_checks.py`
+on Windows Server 2022 and 2025 with Python 3.12, 3.13, and 3.14. It runs by
+hand, and on a push to `main` that changes the script, the helper, or the
+workflow.
 
 ## Limits
 
