@@ -8,6 +8,10 @@ script fails if a result differs from what the helper's text says of Windows:
 - `os.fsync` on a descriptor opened read-only fails, and on one opened
   read-write succeeds.
 - `os.open` refuses a directory.
+
+It also records, with no expectation, what removing the temp file of a
+publication in progress does. Without `--expect-windows` the script runs on any
+system and only records.
 """
 
 from __future__ import annotations
@@ -81,6 +85,29 @@ def replace_in_helper(directory: Path) -> dict:
     return seen
 
 
+def remove_temp_of_open_block(directory: Path) -> dict:
+    """Remove the temp file of a publication that is in progress, before and after the body writes it."""
+    out = {}
+    for when in ("before the body writes", "after the body writes"):
+        index = directory / f"index-{when.split()[0]}"
+        index.write_bytes(b"previous index")
+        seen: dict = {}
+
+        def save() -> None:
+            with index_persistence.index_file_replacement(index) as temp:
+                if when.startswith("after"):
+                    temp.write_bytes(b"new index")
+                seen["removal"] = outcome(lambda: index_persistence.remove_stale_index_temp_file(index))
+                if when.startswith("before"):
+                    temp.write_bytes(b"new index")
+
+        seen["block"] = outcome(save)
+        seen["index_afterwards"] = index.read_bytes().decode()
+        seen["files_afterwards"] = sorted(p.name for p in directory.iterdir() if p.name.startswith(index.name))
+        out[when] = seen
+    return out
+
+
 def fsync_by_access(directory: Path) -> dict:
     """`os.fsync` through a descriptor opened read-only, and through one opened read-write."""
     path = directory / "flushed"
@@ -109,7 +136,7 @@ def main() -> int:
     args = parser.parse_args()
 
     checks = {}
-    for check in (replace_held_file, replace_in_helper, fsync_by_access, open_directory):
+    for check in (replace_held_file, replace_in_helper, remove_temp_of_open_block, fsync_by_access, open_directory):
         with tempfile.TemporaryDirectory() as directory:
             checks[check.__name__] = check(Path(directory))
     with tempfile.TemporaryDirectory() as directory:

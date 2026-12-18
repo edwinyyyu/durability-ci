@@ -37,7 +37,8 @@ durably".
   what each did: a rename over a file that `os.open` holds open, `os.fsync`
   through a read-only and a read-write descriptor, and `os.open` on a
   directory. With `--expect-windows` it fails if a result differs from what the
-  helper's text says of Windows.
+  helper's text says of Windows. It also records what removing the temp file
+  of a publication in progress does.
 
 Controls leave a flush out, to show that a copy can miss a change that was not
 flushed.
@@ -57,9 +58,9 @@ The Windows job runs on Windows Server 2022 and 2025, with NTFS, exFAT, and
 FAT32 on each. Each job uploads its results as a `results-*.json` artifact.
 
 The workflow `.github/workflows/windows-checks.yml` runs `windows_checks.py`
-on Windows Server 2022 and 2025 with Python 3.12, 3.13, and 3.14. It runs by
-hand, and on a push to `main` that changes the script, the helper, or the
-workflow.
+on Windows Server 2022 and 2025 with Python 3.12, 3.13, and 3.14, and records
+the same calls on Linux and macOS. It runs by hand, and on a push to `main`
+that changes the script, the helper, or the workflow.
 
 ## Limits
 
