@@ -1,3 +1,7 @@
+# Copied from MemMachine (https://github.com/MemMachine/MemMachine), pull request 1460,
+# Copyright 2025 MemVerge Inc., under the Apache License 2.0. Changed: one docstring
+# sentence is worded differently, and `flush_index_file` is added from pull request 2045,
+# with a shorter docstring.
 """Atomic, durable publication of an index file."""
 
 import contextlib

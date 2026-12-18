@@ -1,23 +1,64 @@
-# windows-ci
+# durability-ci
 
-Simulated power loss on Windows file systems.
+Simulated power loss on Windows, Linux, and macOS file systems, for the index
+files of MemMachine's SQLite vector store. Its results are the evidence in
+MemMachine pull request 1460, "Publish vector index files atomically and
+durably".
 
-`crash_sim.py` creates a file system on a small virtual disk, runs a sequence
-of file operations, and straight afterwards copies every block of the disk
-through the raw disk device, which sits below the file system and its cache.
-The copy is what a power cut at that instant would leave. Each copy is then
-attached as its own disk, Windows mounts it as it would after a crash, and
-the script reports which files are there and what they hold.
+## The scripts
 
-Every sequence that ends in a flush has a control without one.
+- `crash_sim.py`, Windows: creates NTFS, exFAT, or FAT32 on a small virtual
+  disk and runs sequences of file operations on it. After a sequence, or at a
+  chosen step of one, it copies every block of the disk through the raw disk
+  device, which sits below the file system and its cache. Each copy is later
+  attached as a disk of its own, and the script reports which files it holds
+  and what they contain.
+- `linux_crash_sim.py`, Linux: serves the disk to the kernel as a network block
+  device and records every write and every flush. It then rebuilds the disk as
+  a power failure at each point could leave it, mounts it, and looks at the
+  files. The file systems are ext4, XFS, btrfs, FAT32, and exFAT.
+- `macos_crash_sim.py`, macOS: creates APFS, HFS+, exFAT, or FAT32 on a disk
+  image and clones the image file at a chosen step. Each clone is later
+  attached as a disk of its own.
+- `workload.py`: the sequences that the three scripts run. They include what
+  the store writes around a save (a SQLite commit, the publication of the
+  index, and the commit that trims its log), alternatives to it, and turbovec's
+  own saves. `verdict` reads what a copy holds, as a restarted store would.
+- `index_persistence.py`: the store's helper that publishes an index file,
+  copied from MemMachine. A note at its top says what changed.
+- `crash_shim.c`: on Linux, loaded with `LD_PRELOAD`. While `CRASH_OTHER` names
+  a file, another writer flushes that file before each `fsync` and after each
+  `rename` of the process.
+- `unreadable_load.py`: on Linux, run by hand. It loads, with hnswlib and
+  USearch, an index that a simulated power failure left unreadable on FAT32.
+- `selftest.py`: runs some of the sequences in a directory with no simulated
+  power failure, and prints what `verdict` finds after each step.
 
-The workflow runs it on NTFS and exFAT, on two Windows Server versions. The
-results are in each job's summary and in its `results-*.json` artifact.
+Controls leave a flush out, to show that a copy can miss a change that was not
+flushed.
+
+## Running it
+
+The workflow `.github/workflows/crash-sim.yml` runs on a push to `main` and by
+hand, with these inputs:
+
+- `systems`: any of `windows`, `linux`, and `macos`.
+- `only`: run only the sequences whose name contains one of these, separated by
+  `|`.
+- `linux_fs`: the Linux file systems, separated by spaces.
+- `trials`: trials per sequence on Windows and macOS.
+
+The Windows job runs on Windows Server 2022 and 2025, with NTFS, exFAT, and
+FAT32 on each. Each job uploads its results as a `results-*.json` artifact.
 
 ## Limits
 
-- A copy holds every write the file system issued before the copy finished.
-  It cannot show whether a physical drive would have honored a flush command.
-- A write issued in the instant after a sequence can make a copy look better
-  than the worst case. The controls show how often that happens.
-- The results describe the Windows versions the workflow ran on.
+- A copy holds what the file system had written to the disk. No copy can show
+  whether a physical drive completes a flush.
+- On Windows and macOS a copy is taken between two operations of a sequence,
+  and a write that the system issues while the copy runs can be in it. On
+  Linux the disk is rebuilt at every point.
+
+## License
+
+Apache License 2.0. See `LICENSE`.
