@@ -13,7 +13,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
+        tests: ["files,records,commits 1,commits 100", "moments 20"]
+        target:
           - {os: windows-2022, file_system: NTFS}
           - {os: windows-2022, file_system: exFAT}
           - {os: windows-2022, file_system: FAT32}
@@ -27,7 +28,7 @@ jobs:
           - {os: ubuntu-24.04, file_system: vfat}
           - {os: macos-latest, file_system: APFS}
           - {os: macos-latest, file_system: HFS+J}
-    runs-on: ${{ matrix.os }}
+    runs-on: ${{ matrix.target.os }}
     timeout-minutes: 60
     defaults:
       run:
@@ -51,14 +52,15 @@ jobs:
         run: |
           mkdir results
           failed=0
-          for test in "files" "records" "commits 1" "commits 100" "moments 20"; do
-            command=(python -u simulate_power_failure.py ${{ matrix.file_system }} $test)
+          IFS=, read -ra tests <<< "${{ matrix.tests }}"
+          for test in "${tests[@]}"; do
+            command=(python -u simulate_power_failure.py ${{ matrix.target.file_system }} $test)
             if [ "$RUNNER_OS" = Linux ]; then command=(sudo env TMPDIR=/reflinks "$(which python)" "${command[@]:1}"); fi
-            "${command[@]}" 2>&1 | tee "results/${test// /-}.txt" || failed=1
+            "${command[@]}" | tee "results/${test// /-}.txt" || failed=1
           done
           exit $failed
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: simulated-${{ matrix.os }}-${{ matrix.file_system }}
+          name: simulated-${{ matrix.target.os }}-${{ matrix.target.file_system }}-${{ startsWith(matrix.tests, 'moments') && 'moments' || 'others' }}
           path: results/

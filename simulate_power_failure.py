@@ -184,9 +184,17 @@ def read_windows_disk(disk_number):
     return content
 
 
+def change_windows_process(process, function_name):
+    function = getattr(ctypes.WinDLL("ntdll"), function_name)
+    function.argtypes, function.restype = [ctypes.c_void_p], ctypes.c_long
+    status = function(int(process._handle))
+    if status != 0:
+        raise RuntimeError(f"{function_name} failed with status {status & 0xFFFFFFFF:#x}")
+
+
 def copy_windows_disk(image_path, device, copy_path, process):
     if process:
-        ctypes.WinDLL("ntdll").NtSuspendProcess(ctypes.c_void_p(int(process._handle)))
+        change_windows_process(process, "NtSuspendProcess")
     content = read_windows_disk(device[1])
     for _ in range(20):
         previous_content, content = content, read_windows_disk(device[1])
@@ -195,7 +203,7 @@ def copy_windows_disk(image_path, device, copy_path, process):
     else:
         raise RuntimeError("the disk kept changing while it was read")
     if process:
-        ctypes.WinDLL("ntdll").NtResumeProcess(ctypes.c_void_p(int(process._handle)))
+        change_windows_process(process, "NtResumeProcess")
     with open(image_path, "rb") as image:
         image.seek(DISK_SIZE_MEBIBYTES * MEBIBYTE)
         footer = image.read(VHD_FOOTER_SIZE_BYTES)
@@ -427,13 +435,18 @@ def test_moments(disk, directory, copy_count, journal_mode=""):
         writer = subprocess.Popen([sys.executable, "-c", ENDLESS_COMMIT_PROGRAM, database_path, count_path, *pragmas])
         time.sleep(0.5)
         commit_counts = []
-        for number in range(copy_count):
-            time.sleep(random.random() / 4)
-            commit_counts.append(int(count_path.read_bytes()))
-            assert writer.poll() is None, "the writer stopped"
-            disk.copy(directory / f"copy{number}.vhd", writer)
-        writer.kill()
-        writer.wait()
+        try:
+            for number in range(copy_count):
+                time.sleep(random.random() / 4)
+                commit_counts.append(int(count_path.read_bytes()))
+                assert writer.poll() is None, "the writer stopped"
+                started_at = time.monotonic()
+                disk.copy(directory / f"copy{number}.vhd", writer)
+                seconds = time.monotonic() - started_at
+                print(f"copy {number} at {commit_counts[-1]} commits, {seconds:.1f} s", file=sys.stderr, flush=True)
+        finally:
+            writer.kill()
+            writer.wait()
         unmount(disk.device, disk.mount_path)
         outcomes = {}
         for number, commit_count in enumerate(commit_counts):
