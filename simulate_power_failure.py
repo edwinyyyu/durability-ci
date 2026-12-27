@@ -13,6 +13,7 @@ show whether a physical drive keeps what it was told to write.
     python simulate_power_failure.py FILE_SYSTEM files
     python simulate_power_failure.py FILE_SYSTEM commits COMMIT_COUNT [JOURNAL_MODE]
     python simulate_power_failure.py FILE_SYSTEM records
+    python simulate_power_failure.py FILE_SYSTEM databases
     python simulate_power_failure.py FILE_SYSTEM moments COPY_COUNT [JOURNAL_MODE]
 
 The "moments" test copies the disk at random moments while another process commits. Each copy must be of a single
@@ -130,12 +131,17 @@ class Disk:
         self.device = mount(self.image_path, self.mount_path)
 
     def copy(self, copy_path, writer=None):
-        """Copy the disk at one moment. If a process still writes, the writer is its ID and its count file."""
+        """Copy the disk at one moment. If a process still writes, the writer is its ID and its count file.
+
+        Return the number of commits that the writer had finished before the copy.
+        """
+        commit_count = int(writer[1].read_bytes()) if writer else None
         if IS_WINDOWS:
-            copy_windows_disk(self.image_path, self.device, copy_path, writer)
+            commit_count = copy_windows_disk(self.image_path, self.device, copy_path, writer)
         else:
             option = "-c" if IS_MACOS else "--reflink=always" if writer else "--sparse=always"
             run("cp", option, self.image_path, copy_path)
+        return commit_count
 
 
 def run_powershell(script):
@@ -199,10 +205,11 @@ def change_windows_process(process_id, function_name):
 
 
 def copy_windows_disk(image_path, device, copy_path, writer):
+    commit_count = None
     if writer:
         process_id, count_path = writer
         change_windows_process(process_id, "NtSuspendProcess")
-        commit_count = count_path.read_bytes()
+        commit_count = int(count_path.read_bytes())
     content = read_windows_disk(device[1])
     for _ in range(20):
         previous_content, content = content, read_windows_disk(device[1])
@@ -215,8 +222,9 @@ def copy_windows_disk(image_path, device, copy_path, writer):
         footer = image.read(VHD_FOOTER_SIZE_BYTES)
     copy_path.write_bytes(content + footer)
     if writer:  # Only now, because its flushes make the copy slow to save.
-        assert count_path.read_bytes() == commit_count, "the writer was not paused"
+        assert int(count_path.read_bytes()) == commit_count, "the writer was not paused"
         change_windows_process(process_id, "NtResumeProcess")
+    return commit_count
 
 
 def mount(image_path, mount_path):
@@ -429,6 +437,48 @@ def test_records(disk, directory):
         print_outcomes(f"new name, record, delete the old file, {name}", found)
 
 
+def test_databases(disk, directory):
+    """Create a database in two new directories, and commit five times."""
+    best_flush = "F_FULLFSYNC" if IS_MACOS else "fsync"
+    cases = [
+        (are_directories_flushed, pragmas + FULL_FLUSH * IS_MACOS)
+        for are_directories_flushed in (False, True)
+        for pragmas in SETTINGS
+        for _ in range(TRIAL_COUNT)
+    ]
+    for number, _ in enumerate(cases):
+        (disk.mount_path / f"case{number}").mkdir()
+    disk.remount()
+    for number, (are_directories_flushed, pragmas) in enumerate(cases):
+        case_path = disk.mount_path / f"case{number}"
+        database_path = case_path / "outer" / "inner" / "probe.db"
+        database_path.parent.mkdir(parents=True)
+        if are_directories_flushed:
+            for new_path in (database_path.parent, database_path.parent.parent, case_path):
+                flush(new_path, best_flush)
+        connection = sqlite3.connect(database_path, isolation_level=None)
+        for pragma in pragmas:
+            connection.execute(f"PRAGMA {pragma}").fetchall()
+        connection.execute("CREATE TABLE item (id INTEGER PRIMARY KEY, body BLOB)")
+        for _ in range(5):
+            connection.execute("INSERT INTO item (body) VALUES (randomblob(4000))")
+        disk.copy(directory / f"copy{number}.vhd")
+        connection.close()
+    unmount(disk.device, disk.mount_path)
+    outcomes = {}
+    for number, case in enumerate(cases):
+        device = mount(directory / f"copy{number}.vhd", disk.copy_mount_path)
+        database_path = disk.copy_mount_path / f"case{number}" / "outer" / "inner" / "probe.db"
+        outcome = "database MISSING"
+        if database_path.exists():
+            outcome = run(sys.executable, "-c", READ_PROGRAM, database_path, 5).decode().strip()
+        outcomes.setdefault((case[0], ", ".join(case[1])), []).append(outcome)
+        unmount(device, disk.copy_mount_path)
+    for (are_directories_flushed, name), found in outcomes.items():
+        state = "flushed" if are_directories_flushed else "not flushed"
+        print_outcomes(f"new database, new directories {state}, 5 commits, {name}", found)
+
+
 def test_moments(disk, directory, copy_count, journal_mode=""):
     for pragmas in SETTINGS:
         if journal_mode not in pragmas[0]:
@@ -449,10 +499,9 @@ def test_moments(disk, directory, copy_count, journal_mode=""):
         try:
             for number in range(copy_count):
                 time.sleep(random.random() / 4)
-                commit_counts.append(int(count_path.read_bytes()))
                 assert writer.poll() is None, "the writer stopped"
                 started_at = time.monotonic()
-                disk.copy(directory / f"copy{number}.vhd", (process_id, count_path))
+                commit_counts.append(disk.copy(directory / f"copy{number}.vhd", (process_id, count_path)))
                 seconds = time.monotonic() - started_at
                 print(f"copy {number} at {commit_counts[-1]} commits, {seconds:.1f} s", file=sys.stderr, flush=True)
         finally:
@@ -487,6 +536,8 @@ def main():
             test_files(disk, directory)
         elif test_name == "records":
             test_records(disk, directory)
+        elif test_name == "databases":
+            test_databases(disk, directory)
         elif test_name == "moments":
             test_moments(disk, directory, int(arguments[0]), *arguments[1:])
         else:

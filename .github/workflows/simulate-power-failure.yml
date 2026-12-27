@@ -13,7 +13,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        tests: ["files,records,commits 1,commits 100", "moments 20"]
+        tests: ["files,records,databases,commits 1,commits 100", "moments 20"]
         target:
           - {os: windows-2022, file_system: NTFS}
           - {os: windows-2022, file_system: exFAT}
@@ -28,6 +28,8 @@ jobs:
           - {os: ubuntu-24.04, file_system: vfat}
           - {os: macos-latest, file_system: APFS}
           - {os: macos-latest, file_system: HFS+J}
+          - {os: macos-latest, file_system: ExFAT}
+          - {os: macos-latest, file_system: MS-DOS FAT32}
     runs-on: ${{ matrix.target.os }}
     timeout-minutes: 90
     defaults:
@@ -54,7 +56,7 @@ jobs:
           failed=0
           IFS=, read -ra tests <<< "${{ matrix.tests }}"
           for test in "${tests[@]}"; do
-            command=(python -u simulate_power_failure.py ${{ matrix.target.file_system }} $test)
+            command=(python -u simulate_power_failure.py "${{ matrix.target.file_system }}" $test)
             if [ "$RUNNER_OS" = Linux ]; then command=(sudo env TMPDIR=/reflinks "$(which python)" "${command[@]:1}"); fi
             "${command[@]}" | tee "results/${test// /-}.txt" || failed=1
           done
