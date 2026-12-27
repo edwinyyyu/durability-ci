@@ -222,7 +222,11 @@ def unmount(device, mount_path):
             Dismount-DiskImage -ImagePath '{device[0]}' | Out-Null
         """)
     elif IS_MACOS:
-        run("hdiutil", "detach", "-force", device)
+        for _ in range(20):  # The disk can be busy for a moment, such as when Spotlight reads it.
+            if subprocess.run(["hdiutil", "detach", "-force", device], capture_output=True).returncode == 0:
+                return
+            time.sleep(1)
+        raise RuntimeError(f"{device} is still busy")
     else:
         run("umount", mount_path)
 
