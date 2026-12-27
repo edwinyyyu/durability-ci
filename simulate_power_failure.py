@@ -210,13 +210,13 @@ def copy_windows_disk(image_path, device, copy_path, writer):
             break
     else:
         raise RuntimeError("the disk kept changing while it was read")
-    if writer:
-        assert count_path.read_bytes() == commit_count, "the writer was not paused"
-        change_windows_process(process_id, "NtResumeProcess")
     with open(image_path, "rb") as image:
         image.seek(DISK_SIZE_MEBIBYTES * MEBIBYTE)
         footer = image.read(VHD_FOOTER_SIZE_BYTES)
     copy_path.write_bytes(content + footer)
+    if writer:  # Only now, because its flushes make the copy slow to save.
+        assert count_path.read_bytes() == commit_count, "the writer was not paused"
+        change_windows_process(process_id, "NtResumeProcess")
 
 
 def mount(image_path, mount_path):
