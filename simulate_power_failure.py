@@ -29,6 +29,7 @@ import pathlib
 import platform
 import plistlib
 import random
+import signal
 import sqlite3
 import subprocess
 import sys
@@ -37,9 +38,10 @@ import time
 
 IS_MACOS = sys.platform == "darwin"
 IS_WINDOWS = sys.platform == "win32"
-DISK_SIZE_MEBIBYTES = 1000 if sys.platform == "linux" else 400
+DISK_SIZE_MEBIBYTES = {"linux": 1000, "win32": 200}.get(sys.platform, 400)
 MEBIBYTE = 1024 * 1024
 VHD_FOOTER_SIZE_BYTES = 512
+PROCESS_SUSPEND_RESUME = 0x0800
 TRIAL_COUNT = 3
 FULL_FLUSH = ["fullfsync=ON"]
 SETTINGS = [
@@ -64,7 +66,8 @@ print("ready", flush=True)
 sys.stdin.read()  # The caller copies the disk now, and then kills this process, so that it never closes the connection.
 """
 ENDLESS_COMMIT_PROGRAM = """
-import random, sqlite3, sys
+import os, random, sqlite3, sys
+print(os.getpid(), flush=True)
 database_path, count_path, *pragmas = sys.argv[1:]
 connection = sqlite3.connect(database_path, isolation_level=None)
 for pragma in pragmas:
@@ -126,12 +129,12 @@ class Disk:
         unmount(self.device, self.mount_path)
         self.device = mount(self.image_path, self.mount_path)
 
-    def copy(self, copy_path, process=None):
-        """Copy the disk at one moment. The process is the one that writes to the disk, if it is still writing."""
+    def copy(self, copy_path, writer=None):
+        """Copy the disk at one moment. If a process still writes, the writer is its ID and its count file."""
         if IS_WINDOWS:
-            copy_windows_disk(self.image_path, self.device, copy_path, process)
+            copy_windows_disk(self.image_path, self.device, copy_path, writer)
         else:
-            option = "-c" if IS_MACOS else "--reflink=always" if process else "--sparse=always"
+            option = "-c" if IS_MACOS else "--reflink=always" if writer else "--sparse=always"
             run("cp", option, self.image_path, copy_path)
 
 
@@ -184,17 +187,22 @@ def read_windows_disk(disk_number):
     return content
 
 
-def change_windows_process(process, function_name):
-    function = getattr(ctypes.WinDLL("ntdll"), function_name)
-    function.argtypes, function.restype = [ctypes.c_void_p], ctypes.c_long
-    status = function(int(process._handle))
+def change_windows_process(process_id, function_name):
+    """Pause or resume a process. It must report its own ID, because python.exe can be a launcher for another."""
+    kernel32, ntdll = ctypes.WinDLL("kernel32"), ctypes.WinDLL("ntdll")
+    kernel32.OpenProcess.restype = ctypes.c_void_p
+    handle = kernel32.OpenProcess(PROCESS_SUSPEND_RESUME, False, process_id)
+    status = getattr(ntdll, function_name)(ctypes.c_void_p(handle))
+    kernel32.CloseHandle(ctypes.c_void_p(handle))
     if status != 0:
         raise RuntimeError(f"{function_name} failed with status {status & 0xFFFFFFFF:#x}")
 
 
-def copy_windows_disk(image_path, device, copy_path, process):
-    if process:
-        change_windows_process(process, "NtSuspendProcess")
+def copy_windows_disk(image_path, device, copy_path, writer):
+    if writer:
+        process_id, count_path = writer
+        change_windows_process(process_id, "NtSuspendProcess")
+        commit_count = count_path.read_bytes()
     content = read_windows_disk(device[1])
     for _ in range(20):
         previous_content, content = content, read_windows_disk(device[1])
@@ -202,8 +210,9 @@ def copy_windows_disk(image_path, device, copy_path, process):
             break
     else:
         raise RuntimeError("the disk kept changing while it was read")
-    if process:
-        change_windows_process(process, "NtResumeProcess")
+    if writer:
+        assert count_path.read_bytes() == commit_count, "the writer was not paused"
+        change_windows_process(process_id, "NtResumeProcess")
     with open(image_path, "rb") as image:
         image.seek(DISK_SIZE_MEBIBYTES * MEBIBYTE)
         footer = image.read(VHD_FOOTER_SIZE_BYTES)
@@ -432,7 +441,9 @@ def test_moments(disk, directory, copy_count, journal_mode=""):
         disk.remount()
         count_path = directory / "count"
         count_path.write_bytes(b"000000000")
-        writer = subprocess.Popen([sys.executable, "-c", ENDLESS_COMMIT_PROGRAM, database_path, count_path, *pragmas])
+        command = [sys.executable, "-c", ENDLESS_COMMIT_PROGRAM, database_path, count_path, *pragmas]
+        writer = subprocess.Popen(command, stdout=subprocess.PIPE)
+        process_id = int(writer.stdout.readline())
         time.sleep(0.5)
         commit_counts = []
         try:
@@ -441,12 +452,14 @@ def test_moments(disk, directory, copy_count, journal_mode=""):
                 commit_counts.append(int(count_path.read_bytes()))
                 assert writer.poll() is None, "the writer stopped"
                 started_at = time.monotonic()
-                disk.copy(directory / f"copy{number}.vhd", writer)
+                disk.copy(directory / f"copy{number}.vhd", (process_id, count_path))
                 seconds = time.monotonic() - started_at
                 print(f"copy {number} at {commit_counts[-1]} commits, {seconds:.1f} s", file=sys.stderr, flush=True)
         finally:
-            writer.kill()
+            if writer.poll() is None:
+                os.kill(process_id, signal.SIGTERM if IS_WINDOWS else signal.SIGKILL)
             writer.wait()
+            writer.stdout.close()
         unmount(disk.device, disk.mount_path)
         outcomes = {}
         for number, commit_count in enumerate(commit_counts):
