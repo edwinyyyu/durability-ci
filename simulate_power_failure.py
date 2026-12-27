@@ -16,8 +16,8 @@ show whether a physical drive keeps what it was told to write.
     python simulate_power_failure.py FILE_SYSTEM moments COPY_COUNT [JOURNAL_MODE]
 
 The "moments" test copies the disk at random moments while another process commits. Each copy must be of a single
-moment. So on Linux, TMPDIR must be on a file system that supports reflinks, such as XFS. On Windows, the test pauses the
-process, and reads the disk until two reads in a row are the same.
+moment. So on Linux, TMPDIR must be on a file system that supports reflinks, such as XFS. On Windows, the test pauses
+the process, and reads the disk until two reads in a row are the same.
 
 Each commit writes at least 10 pages, so 100 commits are enough for SQLite to checkpoint in WAL mode, which it does by
 default after 1,000 pages.
@@ -37,7 +37,7 @@ import time
 
 IS_MACOS = sys.platform == "darwin"
 IS_WINDOWS = sys.platform == "win32"
-DISK_SIZE_MEBIBYTES = 400
+DISK_SIZE_MEBIBYTES = 1000 if sys.platform == "linux" else 400
 MEBIBYTE = 1024 * 1024
 VHD_FOOTER_SIZE_BYTES = 512
 TRIAL_COUNT = 3
@@ -71,7 +71,10 @@ for pragma in pragmas:
     connection.execute(f"PRAGMA {pragma}").fetchall()
 count_file, commit_count = open(count_path, "r+b", buffering=0), 0
 while True:
+    connection.execute("BEGIN")
     connection.execute("INSERT INTO item (body) VALUES (randomblob(?))", (random.choice([100, 40000, 200000]),))
+    connection.execute("DELETE FROM item WHERE id = ?", (commit_count - 300,))  # Do not fill the disk.
+    connection.execute("COMMIT")
     commit_count += 1
     count_file.seek(0)
     count_file.write(b"%09d" % commit_count)
@@ -81,8 +84,8 @@ import sqlite3, sys
 try:
     connection = sqlite3.connect(sys.argv[1])
     check = connection.execute("PRAGMA integrity_check").fetchone()[0]
-    row_count = connection.execute("SELECT count(*) FROM item").fetchone()[0]
-    lost_count = int(sys.argv[2]) - row_count
+    last_id = connection.execute("SELECT coalesce(max(id), 0) FROM item").fetchone()[0]
+    lost_count = int(sys.argv[2]) - last_id
     print("damaged" if check != "ok" else f"lost {lost_count}" if lost_count > 0 else "kept")
 except sqlite3.Error as error:
     print("does not open:", error)
