@@ -1,0 +1,64 @@
+name: simulate-power-failure
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [simulate-power-failure]
+
+permissions:
+  contents: read
+
+jobs:
+  simulate:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {os: windows-2022, file_system: NTFS}
+          - {os: windows-2022, file_system: exFAT}
+          - {os: windows-2022, file_system: FAT32}
+          - {os: windows-2025, file_system: NTFS}
+          - {os: windows-2025, file_system: exFAT}
+          - {os: windows-2025, file_system: FAT32}
+          - {os: ubuntu-24.04, file_system: ext4}
+          - {os: ubuntu-24.04, file_system: xfs}
+          - {os: ubuntu-24.04, file_system: btrfs}
+          - {os: ubuntu-24.04, file_system: exfat}
+          - {os: ubuntu-24.04, file_system: vfat}
+          - {os: macos-latest, file_system: APFS}
+          - {os: macos-latest, file_system: HFS+J}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install the file system tools, and make a disk that supports reflinks
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -qy xfsprogs btrfs-progs dosfstools exfatprogs
+          sudo modprobe exfat || { sudo apt-get install -qy "linux-modules-extra-$(uname -r)" && sudo modprobe exfat; }
+          truncate -s 20g "$RUNNER_TEMP/reflinks.img"
+          mkfs.xfs -q "$RUNNER_TEMP/reflinks.img"
+          sudo mkdir /reflinks
+          sudo mount -o loop "$RUNNER_TEMP/reflinks.img" /reflinks
+      - name: Simulate power failures
+        run: |
+          mkdir results
+          failed=0
+          for test in "files" "records" "commits 1" "commits 100" "moments 20"; do
+            command=(python -u simulate_power_failure.py ${{ matrix.file_system }} $test)
+            if [ "$RUNNER_OS" = Linux ]; then command=(sudo env TMPDIR=/reflinks "$(which python)" "${command[@]:1}"); fi
+            "${command[@]}" 2>&1 | tee "results/${test// /-}.txt" || failed=1
+          done
+          exit $failed
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: simulated-${{ matrix.os }}-${{ matrix.file_system }}
+          path: results/

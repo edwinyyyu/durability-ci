@@ -39,6 +39,11 @@ durably".
   directory. With `--expect-windows` it fails if a result differs from what the
   helper's text says of Windows. It also records what removing the temp file
   of a publication in progress does.
+- `simulate_power_failure.py`, Windows, Linux, and macOS: needs only Python and
+  the file system tools. It runs the same general cases on every system: new
+  and replaced files, new directories, SQLite commits in each journal mode, and
+  copies at random moments during long runs of commits. It does not use the
+  other scripts.
 
 Controls leave a flush out, to show that a copy can miss a change that was not
 flushed.
@@ -61,6 +66,10 @@ The workflow `.github/workflows/windows-checks.yml` runs `windows_checks.py`
 on Windows Server 2022 and 2025 with Python 3.12, 3.13, and 3.14, and records
 the same calls on Linux and macOS. It runs by hand, and on a push to `main`
 that changes the script, the helper, or the workflow.
+
+The workflow `.github/workflows/simulate-power-failure.yml` runs
+`simulate_power_failure.py` on Windows Server 2022 and 2025, Ubuntu 24.04, and
+macOS, on each of their file systems.
 
 ## Limits
 
