@@ -52,6 +52,10 @@ TURBOVEC_RETURNED = "turbovec's save returned"
 FILL, NEXT = "turbovec fills spare room in place", "turbovec moves to a new numbered file"
 SPARE_PROTOCOLS = [kind + rest for kind in (FILL, NEXT) for rest in ("", DISTURBED)]
 _SPARE_BYTES = 32 * 1024
+# A partition's first save, which creates the directory that holds its index.
+FIRST, TURBOVEC_FIRST = "first save in a partition directory", "turbovec's first save in a partition directory"
+UNFLUSHED = ", its creation not flushed"
+FIRST_PROTOCOLS = [kind + rest for kind in (FIRST, TURBOVEC_FIRST) for rest in ("", DISTURBED, UNFLUSHED)]
 _DIMENSIONS, _VECTORS = 16, 4000
 
 
@@ -120,6 +124,7 @@ class Workload:
         self.aside = root / "index" / f"{name}.old"
         self.turbovec = root / "index" / f"{name}.tv"
         self.fresh = root / f"{name}.fresh" / "inner"
+        self.partition_index = root / "index" / f"{name}.partition" / "index"
         self.database = root / "databases" / f"{name}.db"
         self.other = root / "elsewhere" / "other.bin"
         self.name = name
@@ -177,6 +182,9 @@ class Workload:
     def run(self, protocol: str, step) -> None:
         """Run `protocol`. With `FULL_FLUSH` after its name, SQLite flushes with F_FULLFSYNC on macOS."""
         name, self.setting, self.full_flush = _split(protocol)
+        if name in FIRST_PROTOCOLS:
+            self._save_first(step, name)
+            return
         if name in SPARE_PROTOCOLS:
             self._save_spare(step, name)
             return
@@ -311,6 +319,35 @@ class Workload:
         self.numbered[0].unlink()
         self.rewrite_and_flush_other()
         step("old index deleted")
+        connection.close()
+
+    def _save_first(self, step, protocol: str) -> None:
+        connection = self._connect()
+        self._commit(connection, "operation = 'new', pending = 1")
+        step("operation committed")
+        if UNFLUSHED in protocol:
+            self.partition_index.parent.mkdir()
+        else:
+            index_persistence.prepare_partition_index_directory(self.partition_index)
+        step("directory ready")
+        disturb = self.rewrite_and_flush_other if DISTURBED in protocol else lambda: None
+        if protocol.startswith(TURBOVEC_FIRST):
+            if DISTURBED in protocol:
+                os.environ["CRASH_OTHER"] = str(self.other)  # read by crash_shim.c, where it is loaded
+            try:
+                _turbovec_old().sync(str(self.partition_index))
+            finally:
+                os.environ.pop("CRASH_OTHER", None)
+            disturb()
+            step(TURBOVEC_RETURNED)
+            index_persistence.flush_index_file(self.partition_index)
+            step("published")
+        else:
+            self._publish(step, disturb, index=self.partition_index)
+        self._commit(connection, "pending = 0")
+        step("log trimmed")
+        self._commit(connection, "pending = pending")
+        step("log trimmed, another transaction committed")
         connection.close()
 
     def _save_turbovec(self, step, protocol: str) -> None:
@@ -524,6 +561,17 @@ def verdict(root: Path, name: str, protocol: str) -> str:
     state = f"operation {operation}, {'in the log' if pending else 'not in the log'}"
     if protocol == "SQLite commits only":
         return f"ok: {state}"
+    if protocol in FIRST_PROTOCOLS:
+        if protocol.startswith(TURBOVEC_FIRST):
+            # The index that the first save writes is the one other sequences call old.
+            content = {"old": "new"}.get(found := _turbovec_content(run.partition_index, IN_PLACE), found)
+        else:
+            content = _content(run.partition_index, name)
+        if content == "missing" and (operation == "old" or pending):
+            return f"ok: no index yet; {state}"  # the store starts empty and replays its log
+        if content != "new":
+            return f"INDEX unusable: {content}; {state}"
+        return f"ok: index new; {state}"
     if protocol in SPARE_PROTOCOLS:
         content = _turbovec_content(run.numbered[current], protocol)
     elif protocol.startswith("turbovec"):

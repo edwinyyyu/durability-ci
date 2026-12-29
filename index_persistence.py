@@ -6,6 +6,7 @@
 
 import contextlib
 import os
+import shutil
 import sys
 from collections.abc import Iterator
 from pathlib import Path
@@ -142,6 +143,42 @@ def create_index_directory(path: Path) -> None:
         missing_directory_paths[-1].parent,
     ):
         _flush_path(directory_path)
+
+
+def prepare_partition_index_directory(index_file_path: Path) -> None:
+    """
+    Make the directory of `index_file_path` ready for a save of the index.
+
+    The directory belongs to one partition, and only its index file is kept in
+    it. This creates the directory if it is missing, and removes everything
+    else that an interrupted save left there. Once this returns, a power
+    failure does not remove the directory. The directory that holds it must
+    exist. The caller must not run two calls for one directory, or a call and a
+    save into it, at the same time.
+
+    Args:
+        index_file_path (Path):
+            The path of the partition's index file.
+
+    Raises:
+        OSError:
+            If the directory cannot be created or flushed, or a leftover
+            cannot be removed.
+    """
+    partition_index_directory_path = index_file_path.parent
+    partition_index_directory_path.mkdir(exist_ok=True)
+    for entry_path in partition_index_directory_path.iterdir():
+        if entry_path == index_file_path:
+            continue
+        if entry_path.is_dir() and not entry_path.is_symlink():
+            shutil.rmtree(entry_path)
+        else:
+            entry_path.unlink()
+    # An index file is there only after a save that ran this first, so the
+    # directory's entry was flushed then. On Windows, the flush of a file in the
+    # directory writes the entry.
+    if sys.platform != "win32" and not index_file_path.exists():
+        _flush_path(partition_index_directory_path.parent)
 
 
 def flush_index_file(path: Path) -> None:

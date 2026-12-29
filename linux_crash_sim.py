@@ -64,6 +64,8 @@ PROTOCOLS = [
         protocol + workload.SETTING + "journal_mode=PERSIST"
         for protocol in [*workload.SPARE_PROTOCOLS, "save into a numbered file, another writer flushes first"]
     ),
+    *workload.FIRST_PROTOCOLS,
+    *(protocol + workload.SETTING + "journal_mode=WAL" for protocol in workload.FIRST_PROTOCOLS),
     "save holding the old index open, set journal_mode=WAL",
     "save with the old index set aside, set journal_mode=WAL",
     "save into a numbered file, another writer flushes first, set journal_mode=WAL",

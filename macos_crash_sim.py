@@ -76,6 +76,12 @@ CASES = [
         ]
     ),
     *(
+        (protocol + setting + workload.FULL_FLUSH, step)
+        for protocol in workload.FIRST_PROTOCOLS
+        for setting in ["", workload.SETTING + "journal_mode=WAL"]
+        for step in ["directory ready", "published", "log trimmed", "log trimmed, another transaction committed"]
+    ),
+    *(
         ("SQLite commits only" + workload.SETTING + setting + full, step)
         for setting in ["journal_mode=PERSIST", "journal_mode=TRUNCATE", "journal_mode=WAL"]
         for full in ["", workload.FULL_FLUSH]

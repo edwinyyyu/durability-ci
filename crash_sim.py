@@ -661,6 +661,12 @@ PROTOCOL_STEPS = [
         ]
     ),
     *(
+        (protocol + setting, step)
+        for protocol in workload.FIRST_PROTOCOLS
+        for setting in ["", workload.SETTING + "journal_mode=WAL"]
+        for step in ["directory ready", "published", "log trimmed", TRIM_ON_DISK]
+    ),
+    *(
         ("save with the old index set aside, set journal_mode=WAL", step)
         for step in ["old index set aside", "renamed", "published", "log trimmed", "old index deleted"]
     ),

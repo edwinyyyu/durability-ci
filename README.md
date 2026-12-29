@@ -23,7 +23,8 @@ durably".
 - `workload.py`: the sequences that the three scripts run. They include what
   the store writes around a save (a SQLite commit, the publication of the
   index, and the commit that trims its log), alternatives to it, and turbovec's
-  own saves. `verdict` reads what a copy holds, as a restarted store would.
+  own saves, and a partition's first save, which creates a directory for its
+  index. `verdict` reads what a copy holds, as a restarted store would.
 - `index_persistence.py`: the store's helper that publishes an index file,
   copied from MemMachine. A note at its top says what changed.
 - `crash_shim.c`: on Linux, loaded with `LD_PRELOAD`. While `CRASH_OTHER` names
